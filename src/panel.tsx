@@ -32,7 +32,11 @@ import {
 } from 'orca'
 import { buildAutomationCommand, buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
 import {
+  DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY,
   isGroupReplyMode,
+  validateFileDownloadDir,
+  validateFileMaxSizeMb,
+  validateFileRetentionDays,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BridgeSnapshot,
@@ -52,6 +56,10 @@ const appIdDraftAtom = atom('appIdDraft', '')
 const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
 const timeoutDraftAtom = atom('timeoutDraft', '')
+const fileDownloadDirDraftAtom = atom('fileDownloadDirDraft', '')
+const fileDownloadDirTouchedAtom = atom<boolean>(false)
+const fileMaxSizeDraftAtom = atom('fileMaxSizeDraft', '')
+const fileRetentionDraftAtom = atom('fileRetentionDraft', '')
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<number | null>(null)
@@ -65,6 +73,15 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(timeoutDraftAtom) && snap.requestTimeoutSec) {
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
+  }
+  if (!read(fileDownloadDirTouchedAtom)) {
+    set(fileDownloadDirDraftAtom, snap.fileDownloadDir)
+  }
+  if (!read(fileMaxSizeDraftAtom) && snap.fileMaxSizeMb !== undefined) {
+    set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+  }
+  if (!read(fileRetentionDraftAtom) && snap.fileRetentionDays !== undefined) {
+    set(fileRetentionDraftAtom, String(snap.fileRetentionDays))
   }
 }
 
@@ -156,12 +173,58 @@ async function handleSaveQuickConfig(): Promise<void> {
   })
 }
 
-/** Group trigger / reply-mode toggles apply immediately (no separate save button). */
+/** Group trigger / reply-mode / attachment toggles apply immediately (no separate save button). */
 async function handleGroupSetting(patch: SettingsPatch, okText: string): Promise<void> {
   await runAction('groupSetting', async () => {
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
     set(noticeAtom, { tone: 'success', text: okText })
+  })
+}
+
+async function handleSaveFileConfig(): Promise<void> {
+  const dirChecked = validateFileDownloadDir(read(fileDownloadDirDraftAtom))
+  if (!dirChecked.ok) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: '下载保存目录需为绝对路径（如 /data/lark-files 或 ~/lark-files，不可含 .. 或设为根目录），留空则使用默认安全目录。'
+    })
+    return
+  }
+  const maxRaw = read(fileMaxSizeDraftAtom).trim()
+  let fileMaxSizeMb: number | undefined
+  if (maxRaw) {
+    const maxChecked = validateFileMaxSizeMb(maxRaw)
+    if (!maxChecked.ok) {
+      set(noticeAtom, { tone: 'warning', text: '单文件大小上限需为 1–100 之间的整数 MB（默认 20 MB）。' })
+      return
+    }
+    fileMaxSizeMb = maxChecked.value
+  }
+  const retentionRaw = read(fileRetentionDraftAtom).trim()
+  let fileRetentionDays: number | undefined
+  if (retentionRaw !== '') {
+    const retChecked = validateFileRetentionDays(retentionRaw)
+    if (!retChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: '文件保留天数需为 0–365 之间的整数（默认 7 天，填 0 表示不自动清理）。'
+      })
+      return
+    }
+    fileRetentionDays = retChecked.value
+  }
+  await runAction('saveFileConfig', async () => {
+    const patch: SettingsPatch = { fileDownloadDir: dirChecked.value }
+    if (fileMaxSizeMb !== undefined) patch.fileMaxSizeMb = fileMaxSizeMb
+    if (fileRetentionDays !== undefined) patch.fileRetentionDays = fileRetentionDays
+    const snap = await plugin.request('bridge.updateSettings', patch)
+    set(snapshotAtom, snap)
+    set(fileDownloadDirTouchedAtom, false)
+    set(fileDownloadDirDraftAtom, snap.fileDownloadDir)
+    set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+    set(fileRetentionDraftAtom, String(snap.fileRetentionDays))
+    set(noticeAtom, { tone: 'success', text: '附件下载与清理配置已保存。' })
   })
 }
 
@@ -309,7 +372,7 @@ function requestLabel(req: RequestSummary): string {
 }
 
 const MINIMAL_SCOPE_SUMMARY =
-  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only'
+  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only、im:resource'
 
 function registrationResultVisible(reg: AppRegistrationSnapshot): boolean {
   return (
@@ -724,6 +787,59 @@ export default function LarkBotPanel() {
           <Text size="xs" muted>
             群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
           </Text>
+        </Stack>
+      </Card>
+
+      <Card title="文件与日志附件落盘" description="自动下载直接消息、引用回复与合并转发中的文件附件，以本地只读路径传给 Bot">
+        <Stack gap="sm">
+          <Switch
+            label="自动下载入站文件与日志附件"
+            checked={snap.fileDownloadEnabled}
+            disabled={busy !== null}
+            onChange={(checked) =>
+              void handleGroupSetting(
+                { fileDownloadEnabled: checked },
+                checked ? '已开启入站文件/日志自动下载落盘。' : '已关闭入站文件下载（仅向 Bot 传递文件名描述）。'
+              )
+            }
+          />
+          <Text size="xs" muted>
+            依赖飞书权限 <Code>im:resource</Code>（一键创建新应用已默认包含；旧应用未开通、超限或超时将自动降级为中文提示，不阻塞请求）。
+          </Text>
+          <Input
+            label="Download Directory"
+            placeholder={`${DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY}（留空使用默认目录）`}
+            value={read(fileDownloadDirDraftAtom)}
+            onChange={(val) => {
+              set(fileDownloadDirTouchedAtom, true)
+              set(fileDownloadDirDraftAtom, val)
+            }}
+          />
+          <Input
+            label="Max File Size (MB)"
+            placeholder="20"
+            value={read(fileMaxSizeDraftAtom)}
+            onChange={(val) => set(fileMaxSizeDraftAtom, val)}
+          />
+          <Input
+            label="File Retention (days)"
+            placeholder="7"
+            value={read(fileRetentionDraftAtom)}
+            onChange={(val) => set(fileRetentionDraftAtom, val)}
+          />
+          <Text size="xs" muted>
+            文件名经过严格清洗并设置 0400 只读权限；保留天数填 0 关闭自动清理（清理仅作用于插件生成的 lark-* 文件）。
+          </Text>
+          <Row gap="xs">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy !== null}
+              onPress={() => void handleSaveFileConfig()}
+            >
+              保存附件配置
+            </Button>
+          </Row>
         </Stack>
       </Card>
 

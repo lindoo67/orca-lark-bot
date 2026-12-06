@@ -7,6 +7,7 @@ import {
   unmarshalPbbp2Frame,
   type Pbbp2Frame
 } from './pbbp2-frame'
+import { fetchFeishuMessageResource } from './file-download'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkBotInfo,
@@ -16,6 +17,8 @@ import type {
   LarkMessageItem,
   LarkReceiveTarget,
   LarkReplyResult,
+  LarkResourceDownloadParams,
+  LarkResourceStream,
   LarkStatusHandler,
   LarkTransport,
   LarkTransportStatus
@@ -39,6 +42,48 @@ export interface FeishuDirectTransportOptions {
 interface TenantTokenCache {
   token: string
   expiresAt: number
+}
+
+/** Shared cached `tenant_access_token` fetcher for native-`fetch` OpenAPI operations. */
+export function createTenantTokenProvider(options: {
+  appId: string
+  appSecret: string
+  domain: string
+  fetchImpl: typeof fetch
+}): (signal: AbortSignal) => Promise<string> {
+  const cleanDomain = options.domain.replace(/\/+$/, '')
+  let cache: TenantTokenCache | null = null
+  return async (signal: AbortSignal): Promise<string> => {
+    const now = Date.now()
+    if (cache && now < cache.expiresAt - 60_000) {
+      return cache.token
+    }
+    const res = await options.fetchImpl(
+      `${cleanDomain}/open-apis/auth/v3/tenant_access_token/internal`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ app_id: options.appId, app_secret: options.appSecret }),
+        signal
+      }
+    )
+    const body = (await res.json()) as {
+      code?: number
+      msg?: string
+      tenant_access_token?: string
+      expire?: number
+    }
+    if (!res.ok || body.code !== 0 || !body.tenant_access_token) {
+      throw new Error(
+        `Feishu tenant_access_token failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`
+      )
+    }
+    cache = {
+      token: body.tenant_access_token,
+      expiresAt: now + (body.expire ?? 7200) * 1000
+    }
+    return cache.token
+  }
 }
 
 interface WsClientConfig {
@@ -146,8 +191,8 @@ export class FeishuDirectTransport implements LarkTransport {
   private readonly domain: string
   private readonly log: (msg: string) => void
   private readonly fetchImpl: typeof fetch
+  private readonly getTenantToken: (signal: AbortSignal) => Promise<string>
 
-  private tokenCache: TenantTokenCache | null = null
   private botInfo: LarkBotInfo = {}
   private status: LarkTransportStatus
   private onMessage?: LarkMessageHandler
@@ -166,6 +211,12 @@ export class FeishuDirectTransport implements LarkTransport {
     this.domain = options.domain.replace(/\/+$/, '')
     this.log = options.log ?? (() => undefined)
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.getTenantToken = createTenantTokenProvider({
+      appId: this.appId,
+      appSecret: this.appSecret,
+      domain: this.domain,
+      fetchImpl: this.fetchImpl
+    })
     this.status = {
       state: 'offline',
       since: Date.now(),
@@ -420,35 +471,7 @@ export class FeishuDirectTransport implements LarkTransport {
   }
 
   private async getTenantAccessToken(signal: AbortSignal): Promise<string> {
-    const now = Date.now()
-    if (this.tokenCache && now < this.tokenCache.expiresAt - 60_000) {
-      return this.tokenCache.token
-    }
-    const res = await this.fetchImpl(
-      `${this.domain}/open-apis/auth/v3/tenant_access_token/internal`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
-        signal
-      }
-    )
-    const body = (await res.json()) as {
-      code?: number
-      msg?: string
-      tenant_access_token?: string
-      expire?: number
-    }
-    if (!res.ok || body.code !== 0 || !body.tenant_access_token) {
-      throw new Error(
-        `Feishu tenant_access_token failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`
-      )
-    }
-    this.tokenCache = {
-      token: body.tenant_access_token,
-      expiresAt: now + (body.expire ?? 7200) * 1000
-    }
-    return this.tokenCache.token
+    return this.getTenantToken(signal)
   }
 
   private async apiRequest<T>(
@@ -623,5 +646,14 @@ export class FeishuDirectTransport implements LarkTransport {
     )
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id }
+  }
+
+  async downloadMessageResource(params: LarkResourceDownloadParams): Promise<LarkResourceStream> {
+    return fetchFeishuMessageResource({
+      domain: this.domain,
+      getToken: (signal) => this.getTenantAccessToken(signal),
+      fetchImpl: this.fetchImpl,
+      params
+    })
   }
 }

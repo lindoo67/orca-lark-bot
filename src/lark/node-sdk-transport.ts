@@ -1,5 +1,10 @@
 import type { TransportMode } from '../types'
-import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
+import {
+  createTenantTokenProvider,
+  FeishuDirectTransport,
+  type FeishuDirectTransportOptions
+} from './feishu-transport'
+import { fetchFeishuMessageResource } from './file-download'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkIncomingMessage,
@@ -7,6 +12,8 @@ import type {
   LarkMessageItem,
   LarkReceiveTarget,
   LarkReplyResult,
+  LarkResourceDownloadParams,
+  LarkResourceStream,
   LarkStatusHandler,
   LarkTransport,
   LarkTransportStatus
@@ -143,6 +150,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private readonly appSecret: string
   private readonly domain: string
   private readonly log: (msg: string) => void
+  private readonly fetchImpl: typeof fetch
+  private readonly getTenantToken: (signal: AbortSignal) => Promise<string>
   private readonly client: InstanceType<LarkNodeSdkModule['Client']>
   private readonly logger: SdkLogger
   private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
@@ -155,6 +164,13 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.appSecret = options.appSecret
     this.domain = options.domain
     this.log = options.log ?? (() => undefined)
+    this.fetchImpl = options.fetchImpl ?? fetch
+    this.getTenantToken = createTenantTokenProvider({
+      appId: this.appId,
+      appSecret: this.appSecret,
+      domain: this.domain,
+      fetchImpl: this.fetchImpl
+    })
     this.logger = createSafeSdkLogger(this.log, this.appSecret)
     this.client = new sdk.Client({
       appId: this.appId,
@@ -420,6 +436,15 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     const messageId = res.data?.message_id
     if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')
     return { messageId }
+  }
+
+  async downloadMessageResource(params: LarkResourceDownloadParams): Promise<LarkResourceStream> {
+    return fetchFeishuMessageResource({
+      domain: this.domain.replace(/\/+$/, ''),
+      getToken: (signal) => this.getTenantToken(signal),
+      fetchImpl: this.fetchImpl,
+      params
+    })
   }
 }
 

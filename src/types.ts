@@ -3,6 +3,19 @@ export const DEFAULT_REQUEST_TIMEOUT_SEC = 600
 export const MIN_REQUEST_TIMEOUT_SEC = 5
 export const MAX_REQUEST_TIMEOUT_SEC = 3600
 
+/** Default single-file download limit in MiB (Feishu IM resource API supports up to 100 MB). */
+export const DEFAULT_FILE_MAX_SIZE_MB = 20
+export const MIN_FILE_MAX_SIZE_MB = 1
+export const MAX_FILE_MAX_SIZE_MB = 100
+
+/** Default local retention window for downloaded Feishu attachments in days (0 disables cleanup). */
+export const DEFAULT_FILE_RETENTION_DAYS = 7
+export const MIN_FILE_RETENTION_DAYS = 0
+export const MAX_FILE_RETENTION_DAYS = 365
+
+/** Display label for the default private download directory when `fileDownloadDir` is empty. */
+export const DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY = '~/.orca-lark-bot-bridge/downloads'
+
 /**
  * Validates a request timeout coming from the panel / bridge.updateSettings.
  * Returns the integer seconds, or an error message when it is not an integer within range.
@@ -18,6 +31,69 @@ export function validateRequestTimeoutSec(
     return { ok: false, error: `requestTimeoutSec must be between ${MIN_REQUEST_TIMEOUT_SEC} and ${MAX_REQUEST_TIMEOUT_SEC} seconds (got ${num})` }
   }
   return { ok: true, value: num }
+}
+
+export function validateFileMaxSizeMb(
+  value: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num)) {
+    return { ok: false, error: `fileMaxSizeMb must be an integer between ${MIN_FILE_MAX_SIZE_MB} and ${MAX_FILE_MAX_SIZE_MB}` }
+  }
+  if (num < MIN_FILE_MAX_SIZE_MB || num > MAX_FILE_MAX_SIZE_MB) {
+    return { ok: false, error: `fileMaxSizeMb must be between ${MIN_FILE_MAX_SIZE_MB} and ${MAX_FILE_MAX_SIZE_MB} MB (got ${num})` }
+  }
+  return { ok: true, value: num }
+}
+
+export function validateFileRetentionDays(
+  value: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num)) {
+    return { ok: false, error: `fileRetentionDays must be an integer between ${MIN_FILE_RETENTION_DAYS} and ${MAX_FILE_RETENTION_DAYS}` }
+  }
+  if (num < MIN_FILE_RETENTION_DAYS || num > MAX_FILE_RETENTION_DAYS) {
+    return { ok: false, error: `fileRetentionDays must be between ${MIN_FILE_RETENTION_DAYS} and ${MAX_FILE_RETENTION_DAYS} days (got ${num})` }
+  }
+  return { ok: true, value: num }
+}
+
+/**
+ * Pure validation for custom download directory paths (safe to call in both panel and worker).
+ * Empty string selects the default `~/.orca-lark-bot-bridge/downloads`; custom paths must be
+ * absolute (`/abs/path`, `~/sub/dir`, or `C:\abs\path`), never a bare root, and contain no `..`.
+ */
+export function validateFileDownloadDir(
+  value: unknown
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'fileDownloadDir must be a string' }
+  }
+  const trimmed = value.trim()
+  if (trimmed === '') {
+    return { ok: true, value: '' }
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { ok: false, error: 'fileDownloadDir must not contain control characters' }
+  }
+  const isPosixAbs = trimmed.startsWith('/')
+  const isHomeRel = trimmed.startsWith('~/')
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmed)
+  if (!isPosixAbs && !isHomeRel && !isWinAbs) {
+    return { ok: false, error: 'fileDownloadDir must be an absolute path (or empty for default)' }
+  }
+  if (
+    /^\/+$/.test(trimmed) ||
+    /^~\/+$/.test(trimmed) ||
+    /^[A-Za-z]:[\\/]+$/.test(trimmed)
+  ) {
+    return { ok: false, error: 'fileDownloadDir cannot be the filesystem or home root directory' }
+  }
+  if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(trimmed)) {
+    return { ok: false, error: 'fileDownloadDir must not contain ".." segments' }
+  }
+  return { ok: true, value: trimmed }
 }
 
 export type BridgeRequestStatus =
@@ -68,6 +144,14 @@ export interface BridgeSettings {
   /** Owner may trigger `/<BotName>` in allowed groups without @bot (needs scope `im:message.group_msg`). */
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  /** Automatically download inbound Feishu files/images (`im:resource`) to local read-only files. */
+  fileDownloadEnabled: boolean
+  /** Custom absolute download directory; empty string uses `~/.orca-lark-bot-bridge/downloads`. */
+  fileDownloadDir: string
+  /** Per-file download ceiling in MiB (1..100, default 20). */
+  fileMaxSizeMb: number
+  /** Days to keep downloaded files before automatic cleanup (0..365, 0 disables cleanup). */
+  fileRetentionDays: number
 }
 
 export interface BotRouteEntry {
@@ -268,6 +352,10 @@ export interface BridgeSnapshot {
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  fileDownloadEnabled: boolean
+  fileDownloadDir: string
+  fileMaxSizeMb: number
+  fileRetentionDays: number
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]
   stats: BridgeStats

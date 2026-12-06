@@ -1,6 +1,6 @@
 // Pure helpers turning Feishu IM message payloads into readable plain text.
-// Binary resources (image / file / audio / media) are described by metadata only: downloading
-// them would need the extra `im:resource` scope plus temp-file lifecycle handling for the Bot.
+// Binary resources (image / file / audio / media) are described concisely here; actual on-disk
+// attachment downloading (`im:resource`) is handled by `file-download.ts` during Phase 2.
 import type { LarkMention, LarkMessageItem } from './types'
 
 const MAX_CARD_TEXT_PARTS = 40
@@ -64,6 +64,9 @@ function extractPostText(parsed: Record<string, unknown>): string {
           break
         case 'media':
           lineText.push('[视频]')
+          break
+        case 'file':
+          lineText.push(str(node.file_name) ? `[文件: ${str(node.file_name)}]` : '[文件]')
           break
         default:
           break

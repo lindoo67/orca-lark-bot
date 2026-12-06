@@ -41,6 +41,10 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     autoConnect: true,
     allowGroupPrefixWithoutMention: true,
     groupReplyMode: 'owner-dm',
+    fileDownloadEnabled: true,
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    fileRetentionDays: 7,
     ...overrides
   }
 }

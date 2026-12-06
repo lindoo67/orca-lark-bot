@@ -165,6 +165,39 @@
         "maximum": 3600
       },
       {
+        "key": "fileDownloadEnabled",
+        "title": "Download Inbound File Attachments",
+        "description": "Automatically download Feishu file/image/media attachments (direct, quoted, and merge-forwarded) to a local read-only directory and pass the path to Orca Bot. Requires Feishu scope im:resource (degrades gracefully if missing).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "fileDownloadDir",
+        "title": "File Download Directory",
+        "description": "Custom absolute directory path for downloaded Feishu attachments. Leave empty to use ~/.orca-lark-bot-bridge/downloads.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.orca-lark-bot-bridge/downloads"
+      },
+      {
+        "key": "fileMaxSizeMb",
+        "title": "Max File Size (MB)",
+        "description": "Maximum allowed size in MiB for a single Feishu attachment download (1–100, default 20). Oversized files are aborted immediately and degrade to a prompt note.",
+        "type": "integer",
+        "default": 20,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "key": "fileRetentionDays",
+        "title": "File Retention (days)",
+        "description": "Days to retain downloaded lark-* attachment files before automatic cleanup (0–365, default 7; set 0 to disable automatic cleanup).",
+        "type": "integer",
+        "default": 7,
+        "minimum": 0,
+        "maximum": 365
+      },
+      {
         "key": "autoConnect",
         "title": "Auto Connect on Startup",
         "description": "Automatically start the Feishu persistent WebSocket connection when credentials are present.",

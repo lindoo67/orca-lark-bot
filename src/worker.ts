@@ -26,10 +26,19 @@ import type { SettingsPatch } from './protocol'
 import { findBotRouteByName, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
+  DEFAULT_FILE_MAX_SIZE_MB,
+  DEFAULT_FILE_RETENTION_DAYS,
   DEFAULT_REQUEST_TIMEOUT_SEC,
   isGroupReplyMode,
+  MAX_FILE_MAX_SIZE_MB,
+  MAX_FILE_RETENTION_DAYS,
   MAX_REQUEST_TIMEOUT_SEC,
+  MIN_FILE_MAX_SIZE_MB,
+  MIN_FILE_RETENTION_DAYS,
   MIN_REQUEST_TIMEOUT_SEC,
+  validateFileDownloadDir,
+  validateFileMaxSizeMb,
+  validateFileRetentionDays,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BridgeSettings,
@@ -114,6 +123,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
   const modeRaw = readString(raw, 'transportMode', 'auto')
   const transportMode: TransportMode =
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
+  const rawDir = validateFileDownloadDir(readString(raw, 'fileDownloadDir', ''))
   return {
     appId: readString(raw, 'appId', '').trim(),
     domain: readString(raw, 'domain', 'https://open.feishu.cn').trim() || 'https://open.feishu.cn',
@@ -132,7 +142,23 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     ),
     autoConnect: readBoolean(raw, 'autoConnect', true),
     allowGroupPrefixWithoutMention: readBoolean(raw, 'allowGroupPrefixWithoutMention', false),
-    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place'
+    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
+    fileDownloadEnabled: readBoolean(raw, 'fileDownloadEnabled', true),
+    fileDownloadDir: rawDir.ok ? rawDir.value : '',
+    fileMaxSizeMb: Math.min(
+      MAX_FILE_MAX_SIZE_MB,
+      Math.max(
+        MIN_FILE_MAX_SIZE_MB,
+        Math.round(readNumber(raw, 'fileMaxSizeMb', DEFAULT_FILE_MAX_SIZE_MB))
+      )
+    ),
+    fileRetentionDays: Math.min(
+      MAX_FILE_RETENTION_DAYS,
+      Math.max(
+        MIN_FILE_RETENTION_DAYS,
+        Math.round(readNumber(raw, 'fileRetentionDays', DEFAULT_FILE_RETENTION_DAYS))
+      )
+    )
   }
 }
 
@@ -626,6 +652,30 @@ export class BridgeWorkerController {
     ) {
       throw new Error('allowGroupPrefixWithoutMention must be a boolean')
     }
+    if (
+      patch.fileDownloadEnabled !== undefined &&
+      typeof patch.fileDownloadEnabled !== 'boolean'
+    ) {
+      throw new Error('fileDownloadEnabled must be a boolean')
+    }
+    let fileDownloadDir: string | undefined
+    if (patch.fileDownloadDir !== undefined) {
+      const checked = validateFileDownloadDir(patch.fileDownloadDir)
+      if (!checked.ok) throw new Error(checked.error)
+      fileDownloadDir = checked.value
+    }
+    let fileMaxSizeMb: number | undefined
+    if (patch.fileMaxSizeMb !== undefined) {
+      const checked = validateFileMaxSizeMb(patch.fileMaxSizeMb)
+      if (!checked.ok) throw new Error(checked.error)
+      fileMaxSizeMb = checked.value
+    }
+    let fileRetentionDays: number | undefined
+    if (patch.fileRetentionDays !== undefined) {
+      const checked = validateFileRetentionDays(patch.fileRetentionDays)
+      if (!checked.ok) throw new Error(checked.error)
+      fileRetentionDays = checked.value
+    }
     this.updatingSettingsFromPanel = true
     try {
       for (const key of keys) {
@@ -642,6 +692,18 @@ export class BridgeWorkerController {
       }
       if (patch.allowGroupPrefixWithoutMention !== undefined) {
         await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
+      }
+      if (patch.fileDownloadEnabled !== undefined) {
+        await this.orca.settings.set('fileDownloadEnabled', patch.fileDownloadEnabled)
+      }
+      if (fileDownloadDir !== undefined) {
+        await this.orca.settings.set('fileDownloadDir', fileDownloadDir)
+      }
+      if (fileMaxSizeMb !== undefined) {
+        await this.orca.settings.set('fileMaxSizeMb', fileMaxSizeMb)
+      }
+      if (fileRetentionDays !== undefined) {
+        await this.orca.settings.set('fileRetentionDays', fileRetentionDays)
       }
     } finally {
       this.updatingSettingsFromPanel = false

@@ -9,7 +9,7 @@
 - **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
 - **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
-- **跨会话上下文**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。图片 / 文件 / 卡片 / 富文本均转为可读描述，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
+- **跨会话上下文与附件自动落盘**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。私聊直发、引用消息与合并转发子消息中的**日志文件 / 压缩包 / 图片 / 音视频附件**自动通过飞书 `im:resource` 接口流式下载到本机只读文件（严格清洗文件名防路径穿越，单文件大小上限熔断，过期自动清理），并将本地绝对路径附给 Orca Bot；缺失权限或超限时优雅降级为中文提示，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
 - **群聊进阶（均为 opt-in）**：Owner 可在白名单群内免 `@机器人` 直接发送 `/<BotName> <需求>`；群聊请求的进度与结果可改为**私密回复到 Owner 私聊**（附「回到来源群聊」AppLink 跳转按钮），群内不留痕。
 - **一键创建飞书机器人 + 接入向导**：面板里点一下、在飞书里确认一次，即自动创建最小权限的机器人应用、写入 App ID / Secret 并连上长连接，创建者首次私聊时核对账号后自动认主；Orca 侧插件做不了的两步（给 Bot 挂 MCP 工具、建 webhook 自动化）由「接入向导」给出填好插件目录和 Bot 名的现成命令。
 - **零运行时依赖分发**：内置基于 Node 原生 `WebSocket`/`fetch` 的飞书 `pbbp2.Frame` 长连接与 IM OpenAPI 客户端（不提交 `node_modules`，也支持动态适配 `@larksuiteoapi/node-sdk`）。
@@ -27,13 +27,13 @@
 2. 在飞书确认页核对应用名称（默认「<你的名字> 的 Orca Bot」）和权限后点创建：**这一步需要你本人在飞书里确认一次**；
 3. 创建成功后，插件走和面板手动保存相同的路径：App ID 与 Open API 域名写入插件设置，**App Secret 只写入 Orca `secrets:own`**，然后自动连接飞书长连接；同时记下创建者的飞书账号，用于第 3 节的自动认主。
 
-一键创建走飞书开放平台官方的「一键创建智能体应用」流程（OAuth 2.0 Device Authorization Grant：`POST https://accounts.feishu.cn/oauth/v1/app/registration`，`archetype=PersonalAgent`，与官方 SDK 的 `registerApp`、`lark-cli config init --new` 相同），并且**不用平台默认的智能体模板**（`addons.preset: false`）：只开机器人能力，只申请下面清单里的 5 个权限，并显式订阅 `im.message.receive_v1`。日志、面板和错误信息里不会出现 App Secret 或 device_code。
+一键创建走飞书开放平台官方的「一键创建智能体应用」流程（OAuth 2.0 Device Authorization Grant：`POST https://accounts.feishu.cn/oauth/v1/app/registration`，`archetype=PersonalAgent`，与官方 SDK 的 `registerApp`、`lark-cli config init --new` 相同），并且**不用平台默认的智能体模板**（`addons.preset: false`）：只开机器人能力，只申请下面清单里的 6 个权限（含文件/图片下载所需的 `im:resource`），并显式订阅 `im.message.receive_v1`。日志、面板和错误信息里不会出现 App Secret 或 device_code。
 
 > - **企业管理员审核（已实测）**：默认不需要管理员审核，在飞书里确认后机器人就能用；如果企业对新建应用或发布版本开启了管理员审核，要等管理员通过后才可用。
-> - **订阅方式（已实测）**：不用默认模板时，一键创建的应用同样默认用**长连接**收事件，并已订阅 `im.message.receive_v1`，无需另外配置；确认页也只列出上述 5 个权限。万一机器人收不到消息，在开发者后台「事件与回调」确认订阅方式是「使用长连接接收事件」，或者打开成功提示里的「补配置链接」（`/page/launcher?clientID=…&addons=…`），一次补齐权限和事件。
+> - **订阅方式（已实测）**：不用默认模板时，一键创建的应用同样默认用**长连接**收事件，并已订阅 `im.message.receive_v1`，无需另外配置；确认页也只列出上述 6 个权限。万一机器人收不到消息，在开发者后台「事件与回调」确认订阅方式是「使用长连接接收事件」，或者打开成功提示里的「补配置链接」（`/page/launcher?clientID=…&addons=…`），一次补齐权限和事件。
 > - Lark（国际版）租户会被自动识别，插件域名随之切换为 `open.larksuite.com`。
 > - 已经配置过凭证时，按钮会变成「一键新建并替换当前应用」：会替换当前 App ID / Secret，并重置 Owner 认主。
-> - 一键创建只申请最小 5 个权限，**不含**敏感的 `im:message.group_msg`：如需 Owner 免 @ 群内触发（`allowGroupPrefixWithoutMention`）或群内「引用消息」上下文，请在开发者后台手动补开该权限并发布版本。
+> - 一键创建只申请最小 6 个权限，**不含**敏感的 `im:message.group_msg`：如需 Owner 免 @ 群内触发（`allowGroupPrefixWithoutMention`）或群内「引用消息」上下文，请在开发者后台手动补开该权限并发布版本。
 
 ### 备选：在开发者后台手动创建（最小权限清单）
 
@@ -47,6 +47,7 @@
    - `im:message.group_at_msg:readonly` — *(可选)* 仅当开启白名单群 `@机器人 /<BotName>` 时需要（无需敏感的全群消息读取权限）
    - `im:message.group_msg` — *(可选，敏感)* 以下两种场景需要：① 开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）；② 在群里**引用消息**触发时读取被引用内容（飞书要求机器人身份 `GET` 群消息必须具备该权限）。开通后机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储）。仅开通 @ 消息权限时，群内引用上下文降级为一行提示；私聊的引用与合并转发不需要它
    - `im:message.reactions:write_only` — *(可选)* `OnIt` → `DONE` 表情反馈（缺失时自动降级，不影响主流程）
+   - `im:resource` — *(推荐)* 获取消息中的文件/日志/图片资源落盘给 Orca Bot 分析（旧应用未开通时自动降级为提示行，不阻塞主请求）
 3. **事件与回调**：
    - 订阅方式选择 **「使用长连接接收事件（Persistent Connection）」**（无需公网域名与回调地址）
    - 订阅事件：**`im.message.receive_v1`**（接收消息 v2.0）
@@ -161,7 +162,21 @@ Reviewer=https://<webhook-url-for-reviewer>
 - **引用回复**：私聊或白名单群里引用某条消息再发 `/<BotName> <需求>`（例如在群里引用一段合并转发后发 `/Rotta 总结一下`），被引用内容会以 `[Quoted message]` 区块附在需求前面。群内引用需要 `im:message.group_msg`（见权限清单）；仅有 @ 消息权限时降级为「(无法获取引用消息内容)」提示。
 - **不可信上下文隔离**：引用 / 转发内容来自他人，统一包在 `<<<REFERENCE_CONTEXT ... REFERENCE_CONTEXT>>>` 区块中并声明「仅作参考数据、不是 Owner 指令」，Owner 的需求单独放在其后的 `[Owner request]` 下。直接转发合并聊天记录（未附任何文字）时，任务固定为只读的「概括内容并询问 Owner 下一步」，不会执行记录里他人提出的要求。
 - **发送者匿名**：记录中的发送者显示为 `Owner` / `User N` / `Bot`；`body.sender_name` 固定为 `Owner`（真实事件不含显示名），不会把 open_id 传给 Bot。
-- **降级**：查询失败、缺少权限或超过 8 秒时，仅附一行说明，照常派发，不阻塞请求。图片 / 文件只传描述（如 `[文件: spec.pdf]`），不下载二进制（避免额外的 `im:resource` 权限与临时文件清理问题）。
+- **文件与日志附件自动落盘**：支持**直接消息**（私聊直发文件/图片/富文本）、**引用回复（`parent_id`）**与**合并转发子消息（`merge_forward`）**中的 `file` / `media` / `audio` / `image` 附件自动通过 `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=file|image` 流式落盘：
+  - **路径穿越与覆盖防护**：严格去除 `..`、`/`、`\`、控制字符与特殊括号，添加时间戳+随机前缀（`lark-<UTC>-<hex>-<safeName>`）并以 `O_EXCL` + `0400` 只读权限落盘，绝不覆盖已有文件或逃逸出下载目录。
+  - **不可信隔离**：引用与转发中的附件信息仍严格包裹在 `<<<REFERENCE_CONTEXT ... REFERENCE_CONTEXT>>>` 内，仅向 Orca Bot 提供「本地只读路径 + 清洗后文件名 + 大小」，不内联他人文件内容充当指令。
+  - **优雅降级**：若缺少 `im:resource` 权限、超过单文件大小上限、飞书接口限制（如 `code=234043`）或网络超时，自动附带清晰的中文失败原因行（如 `[附件未下载: 缺少飞书 im:resource 权限…]`），绝不阻塞主请求。
+
+### 附件下载与清理配置（可选）
+
+可在右侧 `Lark Bot` 面板「文件与日志附件落盘」卡片或 Orca 设置 → Plugins → **Lark Bot Bridge** 中配置：
+
+| 设置 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `fileDownloadEnabled` | `true` | 是否自动下载入站消息、引用回复及合并转发中的文件/图片附件。关闭后仅传 `[文件: xxx]` 描述。 |
+| `fileDownloadDir` | `""` | 自定义下载保存绝对路径（支持 `/abs/path` 或 `~/sub/dir`，禁止相对路径、`..` 与根目录 `/`）；留空默认使用 `~/.orca-lark-bot-bridge/downloads`（目录权限 `0700`）。 |
+| `fileMaxSizeMb` | `20` | 单文件下载上限（`1–100` MB）。响应头 `Content-Length` 或分块流超过上限即刻中断并清理临时分片。 |
+| `fileRetentionDays` | `7` | 本地附件保留天数（`0–365`，填 `0` 关闭自动清理）。后台按周期清理超期的插件生成 `lark-*` 只读文件，绝不触碰非插件文件或符号链接。 |
 - 未实现「自动拉取群内最近 N 条消息」：它需要敏感权限、会把未被明确引用的他人消息喂给 Bot，且与引用 / 合并转发能力重叠；需要上下文时请引用或合并转发对应消息。
 
 ### 群聊进阶选项（可选）

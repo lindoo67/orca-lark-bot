@@ -1,6 +1,7 @@
 // Best-effort cross-chat context for a Bot prompt: expands `merge_forward` chat history and the
 // quoted parent message (`parent_id`) via `GET /open-apis/im/v1/messages/:message_id`.
 // Every failure degrades to a short note; dispatch to the Bot is never blocked.
+import { extractMessageResources, type RequestResourceDownloader } from './file-download'
 import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
 import type { LarkIncomingMessage, LarkMessageItem, LarkTransport } from './types'
 
@@ -23,6 +24,8 @@ const MERGE_FORWARD_LABEL = '[合并转发聊天记录]'
 export interface MessageContext {
   quoted?: string
   forwarded?: string
+  /** Local attachment paths / fallback notes for resources directly attached to the incoming message. */
+  directAttachments?: string[]
 }
 
 /**
@@ -51,6 +54,7 @@ interface SharedBudget {
   rendered: number
   truncated: boolean
   labeler: SenderLabeler
+  downloader?: RequestResourceDownloader
   signal?: AbortSignal
 }
 
@@ -68,6 +72,22 @@ function itemText(item: LarkMessageItem, maxRunes: number): string {
   if (item.deleted) return '[消息已撤回]'
   const text = replaceMentionKeys(describeMessageContent(item.msgType, item.content), item.mentions)
   return truncateRunes(text.trim() || `[${item.msgType}]`, maxRunes)
+}
+
+async function renderItemWithAttachments(
+  item: LarkMessageItem,
+  maxRunes: number,
+  shared: SharedBudget
+): Promise<string> {
+  const baseText = itemText(item, maxRunes)
+  if (item.deleted || !shared.downloader) return baseText
+  const attachmentLines = await shared.downloader.resolveMessageAttachments(
+    item.messageId,
+    item.msgType,
+    item.content,
+    shared.signal
+  )
+  return attachmentLines.length > 0 ? [baseText, ...attachmentLines].join('\n') : baseText
 }
 
 /** Every line terminator a reader / model may honor (CRLF, CR, NEL, VT, FF, LS, PS) becomes LF. */
@@ -126,7 +146,12 @@ async function renderForwardChildren(
     shared.rendered++
     const label = shared.labeler.label(child)
     if (child.msgType !== 'merge_forward' || child.deleted) {
-      pushLine(state, indent, `${label}: ${itemText(child, CONTEXT_LIMITS.maxRunesPerMessage)}`)
+      const rendered = await renderItemWithAttachments(
+        child,
+        CONTEXT_LIMITS.maxRunesPerMessage,
+        shared
+      )
+      pushLine(state, indent, `${label}: ${rendered}`)
       continue
     }
     pushLine(state, indent, `${label}: ${MERGE_FORWARD_LABEL}`)
@@ -142,12 +167,29 @@ async function renderForwardChildren(
   }
 }
 
-function finishTranscript(header: string, state: RenderState, maxRunes: number = CONTEXT_LIMITS.maxRunesTotal): string {
-  return truncateRunes([header, ...state.lines].join('\n'), maxRunes)
+function truncatePreservingAttachmentPaths(text: string, maxRunes: number): string {
+  const runes = Array.from(text)
+  if (runes.length <= maxRunes) return text
+  const cut = runes.slice(0, Math.max(0, maxRunes - 1)).join('')
+  const lastNl = cut.lastIndexOf('\n')
+  const tailLine = lastNl >= 0 ? cut.slice(lastNl + 1) : cut
+  // Never emit a half-truncated local filesystem path if a budget cut lands inside `[附件已下载]`.
+  if (/^\s*\[附件已下载\]/.test(tailLine) && lastNl > 0) {
+    return `${cut.slice(0, lastNl)}\n…`
+  }
+  return `${cut}…`
 }
 
-function newBudget(labeler: SenderLabeler, signal?: AbortSignal): SharedBudget {
-  return { rendered: 0, truncated: false, labeler, signal }
+function finishTranscript(header: string, state: RenderState, maxRunes: number = CONTEXT_LIMITS.maxRunesTotal): string {
+  return truncatePreservingAttachmentPaths([header, ...state.lines].join('\n'), maxRunes)
+}
+
+function newBudget(
+  labeler: SenderLabeler,
+  signal?: AbortSignal,
+  downloader?: RequestResourceDownloader
+): SharedBudget {
+  return { rendered: 0, truncated: false, labeler, downloader, signal }
 }
 
 function newState(shared: SharedBudget): RenderState {
@@ -193,7 +235,8 @@ async function renderQuotedTranscript(
     truncationNote(state)
     return finishTranscript(QUOTED_HEADER, state)
   }
-  pushLine(state, '', `${label}: ${itemText(parent, CONTEXT_LIMITS.maxRunesQuoted)}`)
+  const rendered = await renderItemWithAttachments(parent, CONTEXT_LIMITS.maxRunesQuoted, shared)
+  pushLine(state, '', `${label}: ${rendered}`)
   return finishTranscript(QUOTED_HEADER, state)
 }
 
@@ -202,9 +245,10 @@ export async function expandMergeForward(
   transport: LarkTransport,
   messageId: string,
   labeler: SenderLabeler = new SenderLabeler(),
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  downloader?: RequestResourceDownloader
 ): Promise<string> {
-  return renderForwardTranscript(transport, messageId, newBudget(labeler, signal))
+  return renderForwardTranscript(transport, messageId, newBudget(labeler, signal, downloader))
 }
 
 /** Fetches the quoted parent (expanding it when it is a merge_forward). Throws on API errors. */
@@ -212,37 +256,54 @@ export async function fetchQuotedMessage(
   transport: LarkTransport,
   parentId: string,
   labeler: SenderLabeler = new SenderLabeler(),
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  downloader?: RequestResourceDownloader
 ): Promise<string> {
-  return renderQuotedTranscript(transport, parentId, newBudget(labeler, signal))
+  return renderQuotedTranscript(transport, parentId, newBudget(labeler, signal, downloader))
 }
 
 /**
- * Gathers quoted-parent and merge_forward context for an authorized incoming message within
- * `CONTEXT_LIMITS.timeoutMs`. Lookups that fail or run out of time become a short note. On the
- * deadline the shared `AbortSignal` fires: in-flight GETs are cancelled (direct transport) and
- * no further lookup is started. Both blocks share one message / code-point budget.
+ * Gathers direct attachments, quoted-parent and merge_forward context for an authorized incoming
+ * message within `timeoutMs`. Lookups/downloads that fail or run out of time degrade to short notes;
+ * dispatch to the Bot is never blocked.
  */
 export async function buildMessageContext(params: {
   transport: LarkTransport
   msg: LarkIncomingMessage
   ownerOpenId?: string
+  downloader?: RequestResourceDownloader
   timeoutMs?: number
   log?: (msg: string) => void
 }): Promise<MessageContext> {
-  const { transport, msg, log } = params
+  const { transport, msg, downloader, log } = params
   const wantQuoted = Boolean(msg.parentId)
   const wantForwarded = msg.messageType === 'merge_forward'
-  if (!wantQuoted && !wantForwarded) return {}
+  const wantDirect =
+    Boolean(downloader) && extractMessageResources(msg.messageType, msg.rawContent).length > 0
+  if (!wantQuoted && !wantForwarded && !wantDirect) return {}
 
   const controller = new AbortController()
-  const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal)
+  const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal, downloader)
   const result: MessageContext = {}
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
-  // Sequential so anonymous `User N` labels are numbered deterministically across both blocks.
+  // Sequential so anonymous `User N` labels and per-request download caps stay deterministic.
   const work = (async () => {
-    if (wantQuoted) {
+    if (wantDirect && downloader) {
+      try {
+        result.directAttachments = await downloader.resolveMessageAttachments(
+          msg.messageId,
+          msg.messageType,
+          msg.rawContent,
+          controller.signal
+        )
+      } catch (err) {
+        if (controller.signal.aborted) return
+        log?.(`direct attachment download failed for ${msg.messageId}: ${errMsg(err)}`)
+        result.directAttachments = ['[附件未下载: 下载失败]']
+      }
+    }
+    if (wantQuoted && !controller.signal.aborted) {
       try {
         result.quoted = await renderQuotedTranscript(transport, msg.parentId!, shared)
       } catch (err) {
@@ -276,6 +337,9 @@ export async function buildMessageContext(params: {
     log?.(`message context lookup timed out for ${msg.messageId}`)
     // Snapshot so a late-finishing lookup cannot mutate what the caller already used.
     ctx = {
+      directAttachments: wantDirect
+        ? (result.directAttachments ?? ['[附件未下载: 下载超时]'])
+        : undefined,
       quoted: wantQuoted ? (result.quoted ?? `${QUOTED_HEADER}\n(获取引用消息超时)`) : undefined,
       forwarded: wantForwarded ? (result.forwarded ?? `${FORWARDED_HEADER}\n(展开合并转发超时)`) : undefined
     }
@@ -286,7 +350,8 @@ export async function buildMessageContext(params: {
   // counting the newline that joins them in the serialized reference content.
   if (ctx.quoted && ctx.forwarded) {
     const remaining = CONTEXT_LIMITS.maxRunesTotal - Array.from(ctx.quoted).length - 1
-    ctx.forwarded = remaining > 0 ? truncateRunes(ctx.forwarded, remaining) : undefined
+    ctx.forwarded =
+      remaining > 0 ? truncatePreservingAttachmentPaths(ctx.forwarded, remaining) : undefined
   }
   return ctx
 }
@@ -318,7 +383,9 @@ export function neutralizeReferenceText(text: string): string {
  */
 export function composePromptWithContext(promptText: string, ctx: MessageContext, isMergeForward: boolean): string {
   const blocks = [ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(neutralizeReferenceText)
-  const task = isMergeForward ? BARE_FORWARD_TASK : promptText
+  const baseTask = isMergeForward ? BARE_FORWARD_TASK : promptText
+  const directLines = (ctx.directAttachments ?? []).filter((l) => l.length > 0)
+  const task = directLines.length > 0 ? [baseTask, ...directLines].join('\n') : baseTask
   if (blocks.length === 0) return task
   return [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', OWNER_REQUEST_HEADER, task].join('\n')
 }

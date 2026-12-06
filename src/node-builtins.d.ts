@@ -69,17 +69,45 @@ declare module 'node:http' {
 }
 
 declare module 'node:fs/promises' {
+  export interface Stats {
+    isFile(): boolean
+    isDirectory(): boolean
+    isSymbolicLink(): boolean
+    readonly size: number
+    readonly mtimeMs: number
+  }
+  export interface FileHandle {
+    write(
+      buffer: Uint8Array,
+      offset?: number,
+      length?: number,
+      position?: number | null
+    ): Promise<{ bytesWritten: number; buffer: Uint8Array }>
+    chmod(mode: number): Promise<void>
+    close(): Promise<void>
+  }
+  export function open(path: string, flags: string | number, mode?: number): Promise<FileHandle>
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
+  export function mkdtemp(prefix: string): Promise<string>
   export function writeFile(
     path: string,
-    data: string,
+    data: string | Uint8Array,
     options?: { encoding?: 'utf8'; mode?: number }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
+  export function link(existingPath: string, newPath: string): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function readFile(path: string): Promise<NodeBufferLike>
+  export function readdir(path: string): Promise<string[]>
+  export function stat(path: string): Promise<Stats>
+  export function lstat(path: string): Promise<Stats>
+  export function realpath(path: string): Promise<string>
+  export function utimes(path: string, atime: number | Date, mtime: number | Date): Promise<void>
   export function access(path: string): Promise<void>
+  export function symlink(target: string, path: string): Promise<void>
 }
 
 declare module 'node:zlib' {
@@ -97,8 +125,13 @@ declare module 'node:os' {
 }
 
 declare module 'node:path' {
+  export const sep: string
+  export function basename(p: string, suffix?: string): string
   export function dirname(p: string): string
+  export function extname(p: string): string
+  export function isAbsolute(p: string): boolean
   export function join(...paths: string[]): string
+  export function relative(from: string, to: string): string
   export function resolve(...paths: string[]): string
 }
 

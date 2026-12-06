@@ -22,7 +22,11 @@ const SETTINGS: BridgeSettings = {
   requestTimeoutSec: 60,
   autoConnect: false,
   allowGroupPrefixWithoutMention: true,
-  groupReplyMode: 'in-place'
+  groupReplyMode: 'in-place',
+  fileDownloadEnabled: true,
+  fileDownloadDir: '',
+  fileMaxSizeMb: 20,
+  fileRetentionDays: 7
 }
 
 const GROUP: ConversationBinding = {

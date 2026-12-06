@@ -4,10 +4,33 @@ import type {
   LarkMessageItem,
   LarkReceiveTarget,
   LarkReplyResult,
+  LarkResourceDownloadParams,
+  LarkResourceStream,
+  LarkResourceType,
   LarkStatusHandler,
   LarkTransport,
   LarkTransportStatus
 } from './lark/types'
+import { ResourceTooLargeError } from './lark/file-download'
+
+export type MockResourcePayload =
+  | string
+  | Uint8Array
+  | {
+      data: string | Uint8Array
+      contentType?: string
+      contentDisposition?: string
+      /** Omit (`null`) to simulate chunked transfer without a Content-Length header. */
+      contentLength?: number | null
+      chunkSize?: number
+    }
+
+export interface RecordedResourceDownload {
+  messageId: string
+  fileKey: string
+  type: LarkResourceType
+  maxBytes?: number
+}
 
 export interface RecordedCardReply {
   replyMessageId: string
@@ -68,6 +91,15 @@ export class MockLarkTransport implements LarkTransport {
   readonly getMessageCalls: string[] = []
   /** Scripted `getMessage` results keyed by message_id; an `Error` value is thrown. Missing ids throw. */
   readonly messageLookup = new Map<string, LarkMessageItem[] | Error>()
+  readonly downloadResourceCalls: RecordedResourceDownload[] = []
+  /**
+   * Scripted `downloadMessageResource` payloads keyed by `${messageId}:${fileKey}` or `${fileKey}`.
+   * Values may be raw string/bytes, metadata objects, `Error` instances, or custom async handlers.
+   */
+  readonly resourceLookup = new Map<
+    string,
+    MockResourcePayload | Error | ((params: LarkResourceDownloadParams) => Promise<LarkResourceStream>)
+  >()
   /** Receive ids (chat_id / open_id) whose `sendCard` should fail. */
   readonly failSendCardForReceiveIds = new Set<string>()
   readonly failReplyForMessageIds = new Set<string>()
@@ -216,5 +248,58 @@ export class MockLarkTransport implements LarkTransport {
       })
     }
     return { messageId }
+  }
+
+  async downloadMessageResource(params: LarkResourceDownloadParams): Promise<LarkResourceStream> {
+    params.signal?.throwIfAborted()
+    this.downloadResourceCalls.push({
+      messageId: params.messageId,
+      fileKey: params.fileKey,
+      type: params.type,
+      maxBytes: params.maxBytes
+    })
+    const scripted =
+      this.resourceLookup.get(`${params.messageId}:${params.fileKey}`) ??
+      this.resourceLookup.get(params.fileKey)
+    if (!scripted) {
+      throw new Error(`Simulated downloadMessageResource 404 for ${params.messageId}/${params.fileKey}`)
+    }
+    if (scripted instanceof Error) throw scripted
+    if (typeof scripted === 'function') return scripted(params)
+
+    const normalized =
+      typeof scripted === 'string' || scripted instanceof Uint8Array ? { data: scripted } : scripted
+    const bytes =
+      typeof normalized.data === 'string'
+        ? new TextEncoder().encode(normalized.data)
+        : normalized.data
+    const contentLength =
+      normalized.contentLength === null
+        ? undefined
+        : (normalized.contentLength ?? bytes.byteLength)
+
+    if (params.maxBytes !== undefined && contentLength !== undefined && contentLength > params.maxBytes) {
+      throw new ResourceTooLargeError(params.maxBytes, contentLength)
+    }
+
+    const step = Math.max(1, normalized.chunkSize ?? bytes.byteLength)
+    let offset = 0
+    return {
+      contentLength,
+      contentType: normalized.contentType,
+      contentDisposition: normalized.contentDisposition,
+      body: new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          params.signal?.throwIfAborted()
+          if (offset >= bytes.byteLength) {
+            ctrl.close()
+            return
+          }
+          const end = Math.min(bytes.byteLength, offset + step)
+          ctrl.enqueue(bytes.subarray(offset, end))
+          offset = end
+        }
+      })
+    }
   }
 }

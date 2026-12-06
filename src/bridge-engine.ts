@@ -11,6 +11,11 @@ import {
   type NotifyTargetDecision
 } from './guard'
 import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
+import {
+  createRequestResourceDownloader,
+  FILE_CONTEXT_TIMEOUT_MS,
+  normalizeFileDownloadConfig
+} from './lark/file-download'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
@@ -247,6 +252,10 @@ export class BridgeEngine {
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
       groupReplyMode: settings.groupReplyMode,
+      fileDownloadEnabled: settings.fileDownloadEnabled,
+      fileDownloadDir: settings.fileDownloadDir,
+      fileMaxSizeMb: settings.fileMaxSizeMb,
+      fileRetentionDays: settings.fileRetentionDays,
       ownerPairing: {
         ...owner,
         ownerOpenId: maskFeishuId(owner.ownerOpenId),
@@ -524,7 +533,10 @@ export class BridgeEngine {
       updatedAt: currentNow,
       // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
       // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
-      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
+      deadlineAt:
+        currentNow +
+        (settings.fileDownloadEnabled ? FILE_CONTEXT_TIMEOUT_MS : CONTEXT_LIMITS.timeoutMs) +
+        timeoutMs
     }
     return { record, conv, timeoutMs }
   }
@@ -581,11 +593,20 @@ export class BridgeEngine {
         }
       })
 
-      // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
+      // Best-effort direct attachments + quoted-parent / merge_forward context (bounded; never blocks dispatch).
+      const dlConfig = normalizeFileDownloadConfig(this.getSettings())
+      const downloader = createRequestResourceDownloader({
+        transport,
+        config: dlConfig,
+        nowMs: this.now(),
+        log: this.log
+      })
       const context = await buildMessageContext({
         transport,
         msg,
         ownerOpenId: this.store.getOwnerState().ownerOpenId,
+        downloader,
+        timeoutMs: downloader ? FILE_CONTEXT_TIMEOUT_MS : CONTEXT_LIMITS.timeoutMs,
         log: this.log
       })
       promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')

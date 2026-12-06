@@ -30,7 +30,8 @@ export const MINIMAL_TENANT_SCOPES: readonly string[] = [
   'im:message:send_as_bot',
   'im:message.p2p_msg:readonly',
   'im:message.group_at_msg:readonly',
-  'im:message.reactions:write_only'
+  'im:message.reactions:write_only',
+  'im:resource'
 ]
 
 /** Events the bridge needs, subscribed with the app (tenant) identity. */

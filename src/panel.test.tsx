@@ -43,6 +43,10 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     requestTimeoutSec: 600,
     allowGroupPrefixWithoutMention: false,
     groupReplyMode: 'in-place',
+    fileDownloadEnabled: true,
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    fileRetentionDays: 7,
     ownerPairing: {},
     recentRequests: [],
     stats: {
@@ -506,4 +510,61 @@ test('setup commands quote paths with spaces and quotes so both the shell and Or
     buildMcpToolCommand('/opt/$HOME/x/scripts/mcp-bridge.mjs', '豆芽'),
     `orca bot tools add "node '/opt/\\$HOME/x/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '豆芽'`
   )
+})
+
+test('file download card displays defaults, validates path/size/retention client-side, and persists via bridge.updateSettings', async () => {
+  let state = makeSnapshot()
+  const patches: unknown[] = []
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch } as typeof state
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'im:resource' }))
+  assert.ok(view.find({ text: /0400 只读权限/ }))
+  assert.equal(view.valueOf({ label: 'Download Directory' }), '')
+  assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '20')
+  assert.equal(view.valueOf({ label: 'File Retention (days)' }), '7')
+
+  // Toggle download switch off -> saves immediately.
+  await view.toggle({ label: '自动下载入站文件与日志附件' })
+  assert.deepEqual(patches.at(-1), { fileDownloadEnabled: false })
+
+  // Relative path is rejected in panel before calling worker.
+  await view.type({ label: 'Download Directory' }, 'relative/folder', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 1)
+  assert.ok(view.find({ text: /绝对路径/ }))
+
+  // Out-of-range size is rejected in panel.
+  await view.type({ label: 'Download Directory' }, '/data/lark-files', { replace: true })
+  await view.type({ label: 'Max File Size (MB)' }, '200', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 1)
+  assert.ok(view.find({ text: /1–100/ }))
+
+  // Valid custom directory, size, and 0-day retention save cleanly.
+  await view.type({ label: 'Max File Size (MB)' }, '50', { replace: true })
+  await view.type({ label: 'File Retention (days)' }, '0', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '/data/lark-files',
+    fileMaxSizeMb: 50,
+    fileRetentionDays: 0
+  })
+  assert.equal(view.valueOf({ label: 'Download Directory' }), '/data/lark-files')
+  assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '50')
+  assert.equal(view.valueOf({ label: 'File Retention (days)' }), '0')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
 })

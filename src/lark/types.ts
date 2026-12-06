@@ -74,8 +74,28 @@ export function fallbackReplyUuid(uuid: string | undefined): string | undefined 
 
 /** Default deadline for one Feishu HTTP operation (auth, send, patch, lookup, bot info). */
 export const FEISHU_HTTP_TIMEOUT_MS = 10_000
+/** Default deadline for binary resource streaming downloads (`im/v1/messages/:id/resources/:key`). */
+export const FEISHU_RESOURCE_TIMEOUT_MS = 30_000
 /** Tighter budget for the startup identity lookup (`bot/v3/info`) on both adapters. */
 export const BOT_INFO_TIMEOUT_MS = 5_000
+
+export type LarkResourceType = 'file' | 'image'
+
+export interface LarkResourceDownloadParams {
+  messageId: string
+  fileKey: string
+  type: LarkResourceType
+  /** Optional byte limit checked up front against Content-Length before streaming. */
+  maxBytes?: number
+  signal?: AbortSignal
+}
+
+export interface LarkResourceStream {
+  body: ReadableStream<Uint8Array>
+  contentLength?: number
+  contentType?: string
+  contentDisposition?: string
+}
 
 /**
  * Resolves once the event is durably accepted (Phase 1: guard, dedupe claim, request record; no
@@ -119,4 +139,9 @@ export interface LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }>
+  /**
+   * `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=file|image`.
+   * Requires tenant scope `im:resource`. Throws on API / permission / size errors.
+   */
+  downloadMessageResource?(params: LarkResourceDownloadParams): Promise<LarkResourceStream>
 }
