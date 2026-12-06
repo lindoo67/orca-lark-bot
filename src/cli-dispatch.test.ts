@@ -1,0 +1,690 @@
+import { writeFile, unlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  buildCliHandoffBody,
+  buildCliSubject,
+  isStaleOrClosedChatError,
+  OrcaCliDispatcher,
+  resolveOrcaCliCommand,
+  type CliCommandRequest,
+  type CliCommandResult
+} from './bot/cli-dispatcher'
+import type { LarkIncomingMessage } from './lark/types'
+import { MockLarkTransport } from './mock-transport'
+import { resolveBotRoutes } from './routes'
+import { BridgeStore, STORAGE_KEYS } from './store'
+import * as main from './worker'
+import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
+
+const NOW = 1_795_680_000_000
+
+function makeMessage(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage {
+  return {
+    messageId: 'om_cli_1',
+    chatId: 'oc_dm_owner',
+    chatType: 'p2p',
+    senderOpenId: 'ou_owner_1',
+    senderType: 'user',
+    senderName: 'Owner',
+    messageType: 'text',
+    rawContent: JSON.stringify({ text: overrides.text ?? 'hello' }),
+    text: 'hello',
+    mentions: [],
+    createTimeMs: NOW,
+    ...overrides
+  }
+}
+
+/** Synthesizes the exact `orca orchestration send --json --full` output shape verified on Orca 1.4.290. */
+function makeOrcaSendFullJson(params: {
+  chatId: string
+  messageId: string
+  fromHandle?: string
+  subject?: string
+  body?: string
+}): string {
+  return JSON.stringify({
+    id: 'ec97e279-4acb-4deb-8174-64eb38ce1578',
+    ok: true,
+    result: {
+      message: {
+        id: params.messageId,
+        run_id: 'run_unbound',
+        delivery_contract: 'current_delivery',
+        from_handle: params.fromHandle ?? 'lark-bot-bridge',
+        to_handle: `orca_session_id:${params.chatId}`,
+        subject: params.subject ?? 'subject',
+        body: params.body ?? '',
+        type: 'handoff',
+        priority: 'normal',
+        thread_id: null,
+        payload: '{}',
+        created_at: '2026-12-06T13:27:05Z',
+        delivered_at: null
+      },
+      next: 'Delivered, not read yet.',
+      mutation: {
+        requestId: '578fc37a-c6df-41c7-bde9-f1bcc025cc8d',
+        replayed: false
+      }
+    },
+    _meta: {
+      runtimeId: '7d8b086b-bbdb-420f-9085-69a3c6777bc3'
+    }
+  })
+}
+
+afterEach(async () => {
+  await main.deactivate()
+  setWorkerTestOverrides(null)
+})
+
+test('orca-cli mode: creates new Orca chat on first message, reuses same chatId on follow-ups (DM & group threads), embeds MCP contract, and survives restart', async () => {
+  let fakeNow = NOW
+  let chatCounter = 0
+  let msgCounter = 0
+  const cliCalls: CliCommandRequest[] = []
+  let transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+
+  const runCliCommand = async (req: CliCommandRequest): Promise<CliCommandResult> => {
+    cliCalls.push(structuredClone(req))
+    const chatIdx = req.args.indexOf('--chat')
+    const chatArg = chatIdx >= 0 ? req.args[chatIdx + 1] : ''
+    const resolvedChatId =
+      chatArg === 'new' ? `0830a72c-19a7-4898-8489-00000000000${++chatCounter}` : chatArg
+    return {
+      exitCode: 0,
+      signal: null,
+      stdout: makeOrcaSendFullJson({
+        chatId: resolvedChatId,
+        messageId: `msg_cli_${++msgCounter}`,
+        body: req.stdin
+      }),
+      stderr: ''
+    }
+  }
+
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    runCliCommand,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'Relay',
+      // Default dispatchMode is 'orca-cli', and NO webhookUrl is configured!
+      webhookUrl: '',
+      botRoutes: 'Coder\nReviewer',
+      allowedChatIds: 'oc_team_group',
+      requestTimeoutSec: 600,
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: fakeNow - 10_000
+      }
+    }
+  })
+
+  const worker1 = await mountWorker(main, { host })
+  const snap0 = await worker1.request('bridge.getSnapshot')
+  assert.equal(snap0.dispatchMode, 'orca-cli')
+  assert.equal(snap0.webhookConfigured, false)
+  assert.deepEqual(
+    snap0.routes.map((r) => r.name),
+    ['Relay', 'Coder', 'Reviewer']
+  )
+
+  // 1. First DM message -> `--chat new` to `bot:Relay`, parses chatId `...001`, embeds MCP contract on stdin.
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_dm_1',
+      text: '帮我分析一下昨晚的充电日志异常'
+    })
+  )
+  assert.equal(cliCalls.length, 1)
+  const firstCall = cliCalls[0]
+  assert.ok(firstCall.args.includes('--from'))
+  assert.equal(firstCall.args[firstCall.args.indexOf('--to') + 1], 'bot:Relay')
+  assert.equal(firstCall.args[firstCall.args.indexOf('--chat') + 1], 'new')
+  assert.equal(firstCall.args[firstCall.args.indexOf('--type') + 1], 'handoff')
+  assert.equal(firstCall.args[firstCall.args.indexOf('--body-file') + 1], '-')
+  assert.ok(firstCall.args.includes('--json'))
+  assert.ok(firstCall.args.includes('--full'))
+  assert.match(firstCall.args[firstCall.args.indexOf('--subject') + 1], /充电日志异常/)
+
+  // Verify MCP writeback contract in stdin body (and zero raw open_id / chat_id leakage).
+  const ctrl1 = getActiveBridgeController()!
+  const req1 = ctrl1.store.listRequests()[0]
+  assert.ok(firstCall.stdin?.includes(req1.requestId))
+  assert.ok(firstCall.stdin?.includes(req1.conversationKey))
+  assert.ok(firstCall.stdin?.includes('lark_bridge_report_progress'))
+  assert.ok(firstCall.stdin?.includes('lark_bridge_complete'))
+  assert.ok(firstCall.stdin?.includes('lark_bridge_fail'))
+  assert.ok(firstCall.stdin?.includes('lark_bridge_notify'))
+  assert.equal(firstCall.stdin?.includes('ou_owner_1'), false)
+  assert.equal(firstCall.stdin?.includes('oc_dm_owner'), false)
+
+  const dmChatId = '0830a72c-19a7-4898-8489-000000000001'
+  assert.equal(ctrl1.store.getChatSession(req1.conversationKey)?.chatId, dmChatId)
+  assert.equal(ctrl1.store.getChatSession(req1.conversationKey)?.botName, 'Relay')
+
+  // Bot completes Turn 1 via MCP callback -> patches Feishu card cleanly!
+  assert.equal(
+    (await ctrl1.engine.handleBotComplete({ requestId: req1.requestId, answer: '已定位到 PD 握手超时' })).ok,
+    true
+  )
+
+  // 2. Follow-up DM in the same chat -> reuses `--chat 0830a72c-...001` with a brand-new request_id!
+  fakeNow += 5_000
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_dm_2',
+      text: '那怎么修改状态机重试间隔？'
+    })
+  )
+  assert.equal(cliCalls.length, 2)
+  assert.equal(cliCalls[1].args[cliCalls[1].args.indexOf('--chat') + 1], dmChatId)
+  const req2 = ctrl1.store.listRequests()[0]
+  assert.notEqual(req2.requestId, req1.requestId)
+  assert.ok(cliCalls[1].stdin?.includes(req2.requestId), 'follow-up carries the new turn request_id')
+
+  // 3. Top-level message in allowlisted group opens a Feishu thread, and an in-thread follow-up
+  //    reuses the exact same Orca Chat session via alias keys!
+  fakeNow += 5_000
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_grp_root',
+      chatId: 'oc_team_group',
+      chatType: 'group',
+      text: '@Relay /Coder 帮我看下音频驱动 panic',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Relay' }]
+    })
+  )
+  assert.equal(cliCalls.length, 3)
+  assert.equal(cliCalls[2].args[cliCalls[2].args.indexOf('--to') + 1], 'bot:Coder')
+  assert.equal(cliCalls[2].args[cliCalls[2].args.indexOf('--chat') + 1], 'new')
+  const groupTopicChatId = '0830a72c-19a7-4898-8489-000000000002'
+
+  // Owner replies inside the thread created by replyCard (`omt_reply_om_grp_root`).
+  fakeNow += 2_000
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_grp_followup',
+      chatId: 'oc_team_group',
+      chatType: 'group',
+      rootId: 'om_grp_root',
+      parentId: 'om_grp_root',
+      threadId: 'omt_reply_om_grp_root',
+      text: '@Relay /coder 补一份调用栈分析',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Relay' }]
+    })
+  )
+  assert.equal(cliCalls.length, 4)
+  assert.equal(cliCalls[3].args[cliCalls[3].args.indexOf('--to') + 1], 'bot:Coder')
+  assert.equal(
+    cliCalls[3].args[cliCalls[3].args.indexOf('--chat') + 1],
+    groupTopicChatId,
+    'in-thread follow-up reuses the Orca Chat created by the group root message'
+  )
+
+  // A separate group topic gets its own isolated Orca Chat!
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_grp_other_topic',
+      chatId: 'oc_team_group',
+      chatType: 'group',
+      threadId: 'omt_other_999',
+      text: '@Relay /Coder 另一个独立话题',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Relay' }]
+    })
+  )
+  assert.equal(cliCalls.length, 5)
+  assert.equal(cliCalls[4].args[cliCalls[4].args.indexOf('--chat') + 1], 'new')
+
+  // 4. Restart worker -> persisted session map survives restart and continues reusing dmChatId!
+  await worker1.deactivate()
+  transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    runCliCommand,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+  const worker2 = await mountWorker(main, { host })
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_dm_after_restart',
+      text: '重启之后继续刚才的私聊上下文'
+    })
+  )
+  assert.equal(cliCalls.length, 6)
+  assert.equal(cliCalls[5].args[cliCalls[5].args.indexOf('--chat') + 1], dmChatId)
+  await worker2.deactivate()
+})
+
+test('orca-cli mode: automatically clears stale mapping and rebuilds via --chat new when an Orca chat is closed or deleted', async () => {
+  let fakeNow = NOW
+  let nextChatSeq = 1
+  const closedChats = new Set<string>()
+  const missingChats = new Set<string>()
+  const seenChats: Array<{ to: string; chat: string }> = []
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+
+  const runCliCommand = async (req: CliCommandRequest): Promise<CliCommandResult> => {
+    const to = req.args[req.args.indexOf('--to') + 1]
+    const chat = req.args[req.args.indexOf('--chat') + 1]
+    seenChats.push({ to, chat })
+
+    if (to === 'bot:GhostBot') {
+      const errJson = JSON.stringify({
+        ok: false,
+        error: {
+          code: 'runtime_error',
+          message: 'There is no bot named GhostBot on this computer (its bots: "bot:Relay"), so pick one of those.'
+        }
+      })
+      return { exitCode: 1, signal: null, stdout: errJson, stderr: 'error: runtime_error' }
+    }
+
+    if (chat !== 'new' && closedChats.has(chat)) {
+      // Exact error JSON verified on live Orca 1.4.290 when a bot chat was closed.
+      const errJson = JSON.stringify({
+        ok: false,
+        error: {
+          code: 'session_caller_not_live',
+          message: `Agent session ${chat} has ended: its chat was closed. No message was sent.`
+        }
+      })
+      return { exitCode: 1, signal: null, stdout: errJson, stderr: `error: session_caller_not_live` }
+    }
+
+    if (chat !== 'new' && missingChats.has(chat)) {
+      // Exact error JSON verified on live Orca 1.4.290 when a chat id no longer exists on the bot.
+      const errJson = JSON.stringify({
+        ok: false,
+        error: {
+          code: 'runtime_error',
+          message: `Relay has no chat ${chat}, so pick one that \`orca bot chats --bot "Relay"\` lists.`
+        }
+      })
+      return { exitCode: 1, signal: null, stdout: errJson, stderr: 'error: runtime_error' }
+    }
+
+    const assigned = chat === 'new' ? `chat_uuid_${nextChatSeq++}` : chat
+    return {
+      exitCode: 0,
+      signal: null,
+      stdout: makeOrcaSendFullJson({ chatId: assigned, messageId: `msg_${nextChatSeq}` }),
+      stderr: ''
+    }
+  }
+
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    runCliCommand,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'Relay',
+      dispatchMode: 'orca-cli',
+      webhookUrl: '',
+      botRoutes: 'GhostBot',
+      requestTimeoutSec: 60,
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: fakeNow - 1000
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()!
+
+  // 1. Initial request creates `chat_uuid_1`.
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_1', text: '第一轮问题' }))
+  assert.deepEqual(seenChats, [{ to: 'bot:Relay', chat: 'new' }])
+  const convKey = ctrl.store.listRequests()[0].conversationKey
+  assert.equal(ctrl.store.getChatSession(convKey)?.chatId, 'chat_uuid_1')
+
+  // 2. Close `chat_uuid_1` in Orca -> follow-up hits `session_caller_not_live`, clears `chat_uuid_1`,
+  //    rebuilds `chat_uuid_2` via `--chat new`, and updates store!
+  closedChats.add('chat_uuid_1')
+  fakeNow += 1000
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_2', text: '会话关闭后的追问' }))
+  assert.deepEqual(seenChats.slice(1), [
+    { to: 'bot:Relay', chat: 'chat_uuid_1' },
+    { to: 'bot:Relay', chat: 'new' }
+  ])
+  assert.equal(ctrl.store.getChatSession(convKey)?.chatId, 'chat_uuid_2')
+
+  // 3. Next follow-up uses `chat_uuid_2` directly; then delete `chat_uuid_2` (`has no chat`) -> rebuilds `chat_uuid_3`!
+  fakeNow += 1000
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_3', text: '正常复用新会话' }))
+  assert.deepEqual(seenChats.slice(3), [{ to: 'bot:Relay', chat: 'chat_uuid_2' }])
+
+  missingChats.add('chat_uuid_2')
+  fakeNow += 1000
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_4', text: '会话被删后的追问' }))
+  assert.deepEqual(seenChats.slice(4), [
+    { to: 'bot:Relay', chat: 'chat_uuid_2' },
+    { to: 'bot:Relay', chat: 'new' }
+  ])
+  assert.equal(ctrl.store.getChatSession(convKey)?.chatId, 'chat_uuid_3')
+
+  // 4. Non-existent target Bot (`GhostBot`) fails cleanly on attempt 1 without retry loop or touching Relay's session!
+  fakeNow += 1000
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_5', text: '/GhostBot 试试不存在的 Bot' }))
+  assert.deepEqual(seenChats.slice(6), [{ to: 'bot:GhostBot', chat: 'new' }])
+  const failedGhost = ctrl.store.listRequests().find((r) => r.messageId === 'om_5')
+  assert.equal(failedGhost?.outcome, 'failed')
+  assert.match(failedGhost?.errorMessage ?? '', /未找到名为 "GhostBot" 的 Bot/)
+  assert.equal(ctrl.store.getChatSession(convKey)?.chatId, 'chat_uuid_3')
+
+  await worker.deactivate()
+})
+
+test('URL-less multi-bot routing formats, callback server startup without webhookUrl, and dynamic switch to webhook mode without regression', async () => {
+  // 1. Unit check: resolveBotRoutes in orca-cli vs webhook mode.
+  const cliRoutesFromLines = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: '# comment\nVolt\nFlex, Lux\nAtlas=',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliRoutesFromLines.routes.map((r) => r.name),
+    ['Relay', 'Volt', 'Flex', 'Lux', 'Atlas']
+  )
+  assert.equal(cliRoutesFromLines.routes.every((r) => r.webhookUrl === ''), true)
+
+  const cliRoutesFromJsonArray = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: '["Volt", "Flex"]',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliRoutesFromJsonArray.routes.map((r) => r.name),
+    ['Relay', 'Volt', 'Flex']
+  )
+
+  const cliRoutesFromJsonObj = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: '{"Volt": "", "Rex": "https://hooks.orca.test/rex"}',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliRoutesFromJsonObj.routes.map((r) => [r.name, r.webhookUrl]),
+    [
+      ['Relay', ''],
+      ['Volt', ''],
+      ['Rex', 'https://hooks.orca.test/rex']
+    ]
+  )
+
+  // Webhook mode still ignores URL-less extra route entries (zero regression).
+  const webhookRoutes = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: 'https://hooks.orca.test/relay',
+    botRoutes: 'Volt\nRex=https://hooks.orca.test/rex',
+    dispatchMode: 'webhook'
+  })
+  assert.deepEqual(
+    webhookRoutes.routes.map((r) => r.name),
+    ['Relay', 'Rex']
+  )
+
+  // 2. Worker starts LocalCallbackServer in orca-cli mode with empty webhookUrl, and supports live
+  //    switching between orca-cli and webhook mode!
+  const runtimeFilePath = join(tmpdir(), `orca-lark-cli-mode-cb-${process.pid}-${Date.now()}.json`)
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const cliTargets: string[] = []
+  const originalFetch = globalThis.fetch
+  const webhookHits: Array<{ url: string; targetBot: string }> = []
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.startsWith('https://hooks.orca.test/')) {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { target_bot: string }
+      webhookHits.push({ url, targetBot: parsed.target_bot })
+      return new Response('ok', { status: 200 })
+    }
+    return originalFetch(input as never, init)
+  }) as typeof fetch
+
+  try {
+    setWorkerTestOverrides({
+      createTransport: async () => transport,
+      runtimeFilePath,
+      runCliCommand: async (req) => {
+        cliTargets.push(req.args[req.args.indexOf('--to') + 1])
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: makeOrcaSendFullJson({ chatId: `chat_${cliTargets.length}`, messageId: `msg_${cliTargets.length}` }),
+          stderr: ''
+        }
+      },
+      now: () => NOW
+    })
+
+    const host = mockHost({
+      settings: {
+        appId: 'cli_team_app',
+        domain: 'https://open.feishu.cn',
+        targetBot: 'Relay',
+        dispatchMode: 'orca-cli',
+        webhookUrl: '',
+        botRoutes: 'Volt, Flex',
+        autoConnect: true
+      },
+      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+      storage: {
+        [STORAGE_KEYS.owner]: {
+          ownerOpenId: 'ou_owner_1',
+          ownerDmChatId: 'oc_dm_owner',
+          pairedAt: NOW - 1000
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    const ctrl = getActiveBridgeController()!
+    // LocalCallbackServer started automatically despite webhookUrl === ''!
+    assert.ok(ctrl.getCallbackServer()?.getCallbackUrl())
+
+    // Invalid dispatchMode is rejected without persisting.
+    await assert.rejects(
+      worker.request('bridge.updateSettings', { dispatchMode: 'invalid' as unknown as 'orca-cli' })
+    )
+
+    // URL-less `/volt` and `/flex` dispatch via Orca CLI!
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt', text: '/volt 看下充电电流' }))
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_flex', text: '/FLEX 看下音频杂音' }))
+    assert.deepEqual(cliTargets, ['bot:Volt', 'bot:Flex'])
+    assert.equal(webhookHits.length, 0)
+
+    // Switch live to webhook mode and configure webhook URLs -> dispatches via HTTP POST without restart!
+    await worker.request('bridge.updateSettings', {
+      dispatchMode: 'webhook',
+      webhookUrl: 'https://hooks.orca.test/relay',
+      botRoutes: 'Volt=https://hooks.orca.test/volt'
+    })
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_wh_1', text: '/volt 走 webhook 模式' }))
+    assert.equal(cliTargets.length, 2)
+    assert.deepEqual(webhookHits, [{ url: 'https://hooks.orca.test/volt', targetBot: 'Volt' }])
+
+    await worker.deactivate()
+  } finally {
+    globalThis.fetch = originalFetch
+    await unlink(runtimeFilePath).catch(() => undefined)
+  }
+})
+
+test('real subprocess stdin (--body-file -), env sanitization, bot chats fallback, and concurrent first-turn serialization', async () => {
+  // 1. Real child_process spawn test with a mock CLI script reading stdin (`--body-file -`),
+  //    checking stripped ORCA_* env vars, and testing `bot chats --json` fallback when concise JSON is returned.
+  const mockCliScript = join(tmpdir(), `mock-orca-cli-${process.pid}-${Date.now()}.mjs`)
+  await writeFile(
+    mockCliScript,
+    [
+      `import { readFileSync } from 'node:fs'`,
+      `const args = process.argv.slice(2)`,
+      `if (args[0] === 'bot' && args[1] === 'chats') {`,
+      `  process.stdout.write(JSON.stringify({`,
+      `    ok: true,`,
+      `    result: { chats: [{ id: 'fallback_chat_777', home: false, closed: false, lastActivityAt: 99, lastAsked: 'req_real_proc_1' }] }`,
+      `  }))`,
+      `  process.exit(0)`,
+      `}`,
+      `const stdin = readFileSync(0, 'utf8')`,
+      `if (process.env.ORCA_TERMINAL_HANDLE || process.env.ORCA_PAIRING_CODE) {`,
+      `  process.stdout.write(JSON.stringify({ ok: false, error: { code: 'env_leaked', message: 'ORCA routing env leaked' } }))`,
+      `  process.exit(1)`,
+      `}`,
+      `if (!stdin.includes('特殊字符 $HOME \`uname\` "quotes" \\n 换行')) {`,
+      `  process.stdout.write(JSON.stringify({ ok: false, error: { code: 'bad_stdin', message: 'stdin corrupted' } }))`,
+      `  process.exit(1)`,
+      `}`,
+      `// Emit concise JSON (no to_handle) to also exercise the bot chats --json fallback!`,
+      `process.stdout.write(JSON.stringify({ ok: true, result: { messageId: 'msg_concise_1', next: 'ok' } }))`
+    ].join('\n'),
+    { encoding: 'utf8' }
+  )
+
+  const mem = new Map<string, unknown>()
+  const store = new BridgeStore({
+    get: async (k) => (mem.get(k) as never) ?? null,
+    set: async (k, v) => void mem.set(k, v),
+    delete: async (k) => void mem.delete(k)
+  })
+
+  try {
+    assert.equal(resolveOrcaCliCommand({ ORCA_CLI_COMMAND: '/custom/orca' }), '/custom/orca')
+    assert.equal(resolveOrcaCliCommand({ ORCA_CLI_BIN_DIR: '/opt/orca/bin' }), '/opt/orca/bin/orca')
+
+    const realProcDispatcher = new OrcaCliDispatcher({
+      store,
+      orcaCommand: 'node',
+      env: {
+        ...process.env,
+        ORCA_TERMINAL_HANDLE: 'term_should_be_stripped',
+        ORCA_PAIRING_CODE: 'orca://pair?should_be_stripped'
+      },
+      runCommand: async (req) => {
+        const { defaultRunCliCommand } = await import('./bot/cli-dispatcher')
+        return defaultRunCliCommand({
+          ...req,
+          command: 'node',
+          args: [mockCliScript, ...req.args]
+        })
+      }
+    })
+
+    const specialPrompt = '<<<REFERENCE_CONTEXT\n他人引用\nREFERENCE_CONTEXT>>>\n\n[Owner request]\n特殊字符 $HOME `uname` "quotes" \n 换行'
+    const payload = {
+      request_id: 'req_real_proc_1',
+      conversation_key: 'conv_real_proc',
+      chat_type: 'group' as const,
+      message_id: 'om_real_1',
+      sender_name: 'Owner',
+      target_bot: 'Relay',
+      text: specialPrompt,
+      received_at: new Date(NOW).toISOString()
+    }
+    assert.match(buildCliSubject(payload), /^\[飞书群聊\] 特殊字符/)
+    assert.equal(buildCliSubject(payload).includes('REFERENCE_CONTEXT'), false)
+    assert.ok(buildCliHandoffBody(payload).includes('lark_bridge_complete'))
+
+    const res = await realProcDispatcher.dispatch(payload)
+    assert.equal(res.accepted, true)
+    assert.equal(res.chatId, 'fallback_chat_777')
+    assert.equal(store.getChatSession('conv_real_proc')?.chatId, 'fallback_chat_777')
+  } finally {
+    await unlink(mockCliScript).catch(() => undefined)
+  }
+
+  // 2. Concurrent first-turn requests in the same topic serialize so only ONE `--chat new` runs!
+  const order: string[] = []
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((r) => (releaseFirst = r))
+  let callIdx = 0
+  const concurrentDispatcher = new OrcaCliDispatcher({
+    store,
+    runCommand: async (req) => {
+      const idx = ++callIdx
+      const chatArg = req.args[req.args.indexOf('--chat') + 1]
+      order.push(`${idx}:${chatArg}`)
+      if (idx === 1) await firstGate
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: makeOrcaSendFullJson({ chatId: 'chat_serialized_1', messageId: `msg_${idx}` }),
+        stderr: ''
+      }
+    }
+  })
+
+  const p1 = concurrentDispatcher.dispatch({
+    request_id: 'req_c1',
+    conversation_key: 'conv_race_same_topic',
+    chat_type: 'p2p',
+    message_id: 'om_c1',
+    sender_name: 'Owner',
+    target_bot: 'Relay',
+    text: '消息 1',
+    received_at: new Date(NOW).toISOString()
+  })
+  const p2 = concurrentDispatcher.dispatch({
+    request_id: 'req_c2',
+    conversation_key: 'conv_race_same_topic',
+    chat_type: 'p2p',
+    message_id: 'om_c2',
+    sender_name: 'Owner',
+    target_bot: 'Relay',
+    text: '消息 2',
+    received_at: new Date(NOW).toISOString()
+  })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.deepEqual(order, ['1:new'], 'second message waits for first --chat new to persist chatId')
+  releaseFirst()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(r1.accepted, true)
+  assert.equal(r2.accepted, true)
+  assert.deepEqual(order, ['1:new', '2:chat_serialized_1'])
+
+  // 3. Verify stale-chat classifier boundaries.
+  assert.equal(
+    isStaleOrClosedChatError({ code: 'session_caller_not_live', message: 'Agent session x has ended: its chat was closed.' }),
+    true
+  )
+  assert.equal(
+    isStaleOrClosedChatError({ code: 'runtime_error', message: 'Relay has no chat 123, so pick one.' }),
+    true
+  )
+  assert.equal(
+    isStaleOrClosedChatError({ code: 'runtime_error', message: 'There is no bot named Foo on this computer.' }),
+    false
+  )
+})

@@ -116,6 +116,13 @@ export type FeishuChatType = 'p2p' | 'group'
 
 export type TransportMode = 'auto' | 'direct' | 'node-sdk'
 
+/** How Feishu messages reach the target Orca Bot: per-topic Orca CLI chat reuse or legacy webhook.call. */
+export type DispatchMode = 'orca-cli' | 'webhook'
+
+export function isDispatchMode(value: unknown): value is DispatchMode {
+  return value === 'orca-cli' || value === 'webhook'
+}
+
 /** Where group-originated request cards go: the group thread (default) or the Owner's private DM. */
 export type GroupReplyMode = 'in-place' | 'owner-dm'
 
@@ -134,6 +141,7 @@ export interface BridgeSettings {
   appId: string
   domain: string
   targetBot: string
+  dispatchMode: DispatchMode
   webhookUrl: string
   botRoutes: string
   allowedChatIds: string
@@ -223,6 +231,17 @@ export interface ConversationBinding {
   lastMessageId: string
   createdAt: number
   updatedAt: number
+}
+
+/** Persisted per-topic Orca Chat reuse mapping (`conversationKey -> { chatId, botName, updatedAt }`). */
+export interface OrcaChatSession {
+  chatId: string
+  botName: string
+  updatedAt: number
+}
+
+export interface OrcaChatSessionRecord extends OrcaChatSession {
+  conversationKey: string
 }
 
 export interface PendingPairingCode {
@@ -337,11 +356,14 @@ export interface BridgeStats {
   notifications: number
   dedupedMessages: number
   bindingsCount: number
+  /** Cached `conversationKey -> chatId` entries for Orca CLI session reuse. */
+  chatSessionsCount?: number
 }
 
 export interface BridgeSnapshot {
   connection: ConnectionSnapshot
   targetBot: string
+  dispatchMode: DispatchMode
   appId: string
   domain: string
   hasAppSecret: boolean

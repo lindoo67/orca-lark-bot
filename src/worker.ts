@@ -7,6 +7,7 @@ import type { Disposable, JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { writeBoundedValue } from './bounded-storage'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
+import { OrcaCliDispatcher, type CliCommandRunner } from './bot/cli-dispatcher'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
 import {
@@ -29,6 +30,7 @@ import {
   DEFAULT_FILE_MAX_SIZE_MB,
   DEFAULT_FILE_RETENTION_DAYS,
   DEFAULT_REQUEST_TIMEOUT_SEC,
+  isDispatchMode,
   isGroupReplyMode,
   MAX_FILE_MAX_SIZE_MB,
   MAX_FILE_RETENTION_DAYS,
@@ -56,6 +58,8 @@ const EVENT_SNAPSHOT_COALESCE_MS = 2_000
 export interface WorkerTestOverrides {
   createTransport?: (settings: BridgeSettings, appSecret: string) => Promise<LarkTransport>
   createDispatcher?: (getSettings: () => BridgeSettings) => BotDispatcher
+  /** Mock subprocess runner for `OrcaCliDispatcher` in unit/integration tests. */
+  runCliCommand?: CliCommandRunner
   runtimeFilePath?: string | null
   startCallbackServer?: boolean
   now?: () => number
@@ -128,6 +132,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     appId: readString(raw, 'appId', '').trim(),
     domain: readString(raw, 'domain', 'https://open.feishu.cn').trim() || 'https://open.feishu.cn',
     targetBot: readString(raw, 'targetBot', 'MyBot').trim() || 'MyBot',
+    dispatchMode: isDispatchMode(raw.dispatchMode) ? raw.dispatchMode : 'orca-cli',
     webhookUrl: readString(raw, 'webhookUrl', '').trim(),
     botRoutes: readString(raw, 'botRoutes', ''),
     allowedChatIds: readString(raw, 'allowedChatIds', ''),
@@ -201,23 +206,35 @@ export class BridgeWorkerController {
     this.orca = orca
     this.overrides = overrides
     this.store = new BridgeStore(orca.storage)
+    const webhookDispatcher = new OrcaWebhookDispatcher({
+      getWebhookUrl: (targetBot) => {
+        const { defaultRoute, routes } = resolveBotRoutes({
+          targetBot: this.settings.targetBot,
+          webhookUrl: this.settings.webhookUrl,
+          botRoutes: this.settings.botRoutes,
+          dispatchMode: this.settings.dispatchMode
+        })
+        if (targetBot) {
+          const matched = findBotRouteByName(routes, targetBot)
+          if (matched) return matched.webhookUrl
+        }
+        return defaultRoute.webhookUrl
+      },
+      log: (msg) => this.orca.log(msg)
+    })
+    const cliDispatcher = new OrcaCliDispatcher({
+      store: this.store,
+      runCommand: overrides?.runCliCommand,
+      now: overrides?.now,
+      log: (msg) => this.orca.log(msg)
+    })
     this.dispatcher =
-      overrides?.createDispatcher?.(() => this.settings) ??
-      new OrcaWebhookDispatcher({
-        getWebhookUrl: (targetBot) => {
-          const { defaultRoute, routes } = resolveBotRoutes({
-            targetBot: this.settings.targetBot,
-            webhookUrl: this.settings.webhookUrl,
-            botRoutes: this.settings.botRoutes
-          })
-          if (targetBot) {
-            const matched = findBotRouteByName(routes, targetBot)
-            if (matched) return matched.webhookUrl
-          }
-          return defaultRoute.webhookUrl
-        },
-        log: (msg) => this.orca.log(msg)
-      })
+      overrides?.createDispatcher?.(() => this.settings) ?? {
+        dispatch: (payload, options) =>
+          this.settings.dispatchMode === 'webhook'
+            ? webhookDispatcher.dispatch(payload, options)
+            : cliDispatcher.dispatch(payload, options)
+      }
 
     this.engine = new BridgeEngine({
       store: this.store,
@@ -252,9 +269,18 @@ export class BridgeWorkerController {
     const { routes } = resolveBotRoutes({
       targetBot: this.settings.targetBot,
       webhookUrl: this.settings.webhookUrl,
-      botRoutes: this.settings.botRoutes
+      botRoutes: this.settings.botRoutes,
+      dispatchMode: this.settings.dispatchMode
     })
     return routes.some((r) => r.webhookUrl.trim().length > 0)
+  }
+
+  /** Whether the configured dispatch mode can receive MCP callbacks (`orca-cli` needs no webhook URL). */
+  private hasDispatchChannelConfigured(): boolean {
+    if (this.settings.dispatchMode === 'orca-cli') {
+      return Boolean(this.settings.targetBot.trim())
+    }
+    return this.hasAnyWebhookConfigured()
   }
 
   private hasCredentialsReady(): boolean {
@@ -409,7 +435,11 @@ export class BridgeWorkerController {
           const prevAppId = this.settings.appId
           const prevDomain = this.settings.domain
           await this.reloadConfig()
-          if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
+          if (
+            (this.settings.autoConnect || this.transportStatus.state === 'connected') &&
+            this.hasDispatchChannelConfigured() &&
+            !this.callbackServer
+          ) {
             await this.ensureCallbackServer()
           }
           const endpointChanged =
@@ -423,11 +453,11 @@ export class BridgeWorkerController {
       })
     )
 
-    // Start local loopback callback server when autoConnect is enabled and any webhook is configured
+    // Start local loopback callback server when autoConnect is enabled and dispatch channel is ready
     // (skipping autoConnect: false prevents offline `orca plugin check` runs from clobbering a live runtime.json).
     if (
       this.overrides?.startCallbackServer === true ||
-      (this.settings.autoConnect && this.hasAnyWebhookConfigured())
+      (this.settings.autoConnect && this.hasDispatchChannelConfigured())
     ) {
       await this.ensureCallbackServer()
     }
@@ -530,7 +560,7 @@ export class BridgeWorkerController {
       this.transport = null
     }
 
-    if (this.hasAnyWebhookConfigured() || this.overrides?.startCallbackServer === true) {
+    if (this.hasDispatchChannelConfigured() || this.overrides?.startCallbackServer === true) {
       await this.ensureCallbackServer()
     }
 
@@ -643,6 +673,9 @@ export class BridgeWorkerController {
       requestTimeoutSec = checked.value
     }
     // Validate before persisting anything so a bad value never leaves a half-applied patch.
+    if (patch.dispatchMode !== undefined && !isDispatchMode(patch.dispatchMode)) {
+      throw new Error('dispatchMode must be "orca-cli" or "webhook"')
+    }
     if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
       throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
     }
@@ -687,6 +720,9 @@ export class BridgeWorkerController {
       if (requestTimeoutSec !== undefined) {
         await this.orca.settings.set('requestTimeoutSec', requestTimeoutSec)
       }
+      if (patch.dispatchMode !== undefined) {
+        await this.orca.settings.set('dispatchMode', patch.dispatchMode)
+      }
       if (patch.groupReplyMode !== undefined) {
         await this.orca.settings.set('groupReplyMode', patch.groupReplyMode)
       }
@@ -728,7 +764,11 @@ export class BridgeWorkerController {
 
   /** After credentials/settings were written: start callbacks if needed, push state, reconnect. */
   private async applyConfigChange(credentialsChanged: boolean): Promise<BridgeSnapshot> {
-    if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
+    if (
+      (this.settings.autoConnect || this.transportStatus.state === 'connected') &&
+      this.hasDispatchChannelConfigured() &&
+      !this.callbackServer
+    ) {
       await this.ensureCallbackServer()
     }
     const snap = this.engine.getSnapshot()

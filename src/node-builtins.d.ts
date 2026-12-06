@@ -4,6 +4,7 @@
 
 declare const process: {
   readonly pid: number
+  readonly platform?: string
   readonly env: Record<string, string | undefined>
   cwd(): string
 }
@@ -139,7 +140,11 @@ declare module 'node:path' {
 
 declare module 'node:child_process' {
   export interface ChildProcessWithoutNullStreams {
-    stdin: { write(chunk: string): boolean; end(): void }
+    stdin: {
+      write(chunk: string): boolean
+      end(chunk?: string): void
+      on(event: 'error', listener: (err: Error) => void): void
+    }
     stdout: {
       setEncoding(enc: 'utf8'): void
       on(event: 'data', listener: (chunk: string) => void): void
@@ -148,7 +153,7 @@ declare module 'node:child_process' {
       setEncoding(enc: 'utf8'): void
       on(event: 'data', listener: (chunk: string) => void): void
     }
-    on(event: 'exit', listener: (code: number | null, signal: string | null) => void): void
+    on(event: 'exit' | 'close', listener: (code: number | null, signal: string | null) => void): void
     on(event: 'error', listener: (err: Error) => void): void
     kill(signal?: string): boolean
   }

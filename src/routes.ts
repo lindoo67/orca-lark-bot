@@ -1,4 +1,4 @@
-import type { BotRouteEntry, BotRouteSummary } from './types'
+import type { BotRouteEntry, BotRouteSummary, DispatchMode } from './types'
 
 const VALID_BOT_NAME_RE = /^[^\s/:：]+$/
 
@@ -14,11 +14,33 @@ export function maskWebhookUrl(raw: string): string {
   }
 }
 
-function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: string }> {
+function parseExtraRoutePairs(
+  raw: string,
+  allowEmptyWebhook: boolean
+): Array<{ name: string; webhookUrl: string }> {
   const trimmed = raw.trim()
   if (!trimmed) return []
 
-  // JSON object format: { "Coder": "https://...", "Reviewer": "https://..." }
+  // JSON array format (orca-cli mode): ["Coder", "Reviewer"]
+  if (allowEmptyWebhook && trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (Array.isArray(parsed)) {
+        const entries: Array<{ name: string; webhookUrl: string }> = []
+        for (const item of parsed) {
+          const name = typeof item === 'string' ? item.trim() : ''
+          if (name && VALID_BOT_NAME_RE.test(name)) {
+            entries.push({ name, webhookUrl: '' })
+          }
+        }
+        return entries
+      }
+    } catch {
+      // Fall through to line-based parser if JSON is malformed.
+    }
+  }
+
+  // JSON object format: { "Coder": "https://...", "Reviewer": "https://..." } (or "" in orca-cli mode)
   if (trimmed.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmed) as unknown
@@ -27,7 +49,7 @@ function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: st
         for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
           const name = key.trim()
           const url = typeof val === 'string' ? val.trim() : ''
-          if (name && VALID_BOT_NAME_RE.test(name) && url) {
+          if (name && VALID_BOT_NAME_RE.test(name) && (url || allowEmptyWebhook)) {
             entries.push({ name, webhookUrl: url })
           }
         }
@@ -38,17 +60,27 @@ function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: st
     }
   }
 
-  // Line-based format: `BotName=https://...` (supports `#` comments and blank lines).
+  // Line-based format: `BotName=https://...` or (in orca-cli mode) bare Bot names separated by newlines/commas.
   const entries: Array<{ name: string; webhookUrl: string }> = []
   for (const rawLine of trimmed.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#')) continue
     const eqIndex = line.indexOf('=')
-    if (eqIndex <= 0) continue
-    const name = line.slice(0, eqIndex).trim()
-    const webhookUrl = line.slice(eqIndex + 1).trim()
-    if (name && VALID_BOT_NAME_RE.test(name) && webhookUrl) {
-      entries.push({ name, webhookUrl })
+    if (eqIndex > 0) {
+      const name = line.slice(0, eqIndex).trim()
+      const webhookUrl = line.slice(eqIndex + 1).trim()
+      if (name && VALID_BOT_NAME_RE.test(name) && (webhookUrl || allowEmptyWebhook)) {
+        entries.push({ name, webhookUrl })
+      }
+      continue
+    }
+    if (allowEmptyWebhook && eqIndex < 0) {
+      for (const token of line.split(/[,;，；\s]+/)) {
+        const name = token.trim()
+        if (name && VALID_BOT_NAME_RE.test(name)) {
+          entries.push({ name, webhookUrl: '' })
+        }
+      }
     }
   }
   return entries
@@ -57,14 +89,17 @@ function parseExtraRoutePairs(raw: string): Array<{ name: string; webhookUrl: st
 /**
  * Builds the normalized multi-bot routing table from default `targetBot`/`webhookUrl`
  * plus optional `botRoutes`. Matching is case-insensitive while preserving canonical names.
+ * In `orca-cli` mode, routes do not require a Webhook URL and may be listed by Bot name alone.
  */
 export function resolveBotRoutes(params: {
   targetBot: string
   webhookUrl: string
   botRoutes: string
+  dispatchMode?: DispatchMode
 }): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
   const defaultName = params.targetBot.trim() || 'MyBot'
   const defaultUrl = params.webhookUrl.trim()
+  const allowEmptyWebhook = params.dispatchMode === 'orca-cli'
 
   const byLower = new Map<string, BotRouteEntry>()
   const defaultRoute: BotRouteEntry = {
@@ -74,12 +109,14 @@ export function resolveBotRoutes(params: {
   }
   byLower.set(defaultName.toLowerCase(), defaultRoute)
 
-  for (const extra of parseExtraRoutePairs(params.botRoutes)) {
+  for (const extra of parseExtraRoutePairs(params.botRoutes, allowEmptyWebhook)) {
     const key = extra.name.toLowerCase()
     const existing = byLower.get(key)
     if (existing) {
       // Allow botRoutes to fill in or override URL for the same bot while keeping default flag.
-      existing.webhookUrl = extra.webhookUrl
+      if (extra.webhookUrl) {
+        existing.webhookUrl = extra.webhookUrl
+      }
     } else {
       byLower.set(key, {
         name: extra.name,

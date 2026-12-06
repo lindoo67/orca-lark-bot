@@ -10,6 +10,8 @@ import { truncateRunes } from './lark/message-content'
 import type {
   BridgeRequestRecord,
   ConversationBinding,
+  OrcaChatSession,
+  OrcaChatSessionRecord,
   OwnerPairingState
 } from './types'
 
@@ -21,11 +23,14 @@ export const STORAGE_KEYS = {
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
-  setup: 'bridge:setup:v1'
+  setup: 'bridge:setup:v1',
+  /** Per-conversation Orca CLI chat session reuse table (conversationKey -> { chatId, botName, updatedAt }). */
+  sessions: 'bridge:sessions:v1'
 } as const
 
 const MAX_DEDUPE_ENTRIES = 1000
 const MAX_BINDING_ENTRIES = 500
+export const MAX_CHAT_SESSION_ENTRIES = 500
 const MAX_REQUEST_RECORDS = 200
 const MIN_HISTORY_SLOTS = 50
 
@@ -85,6 +90,7 @@ export class BridgeStore {
   private loading?: Promise<void>
   private dedupeMap = new Map<string, number>()
   private bindingsMap = new Map<string, ConversationBinding>()
+  private sessionsMap = new Map<string, OrcaChatSession>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
   private ownerState: OwnerPairingState = {}
   private writeChain: Promise<unknown> = Promise.resolve()
@@ -112,11 +118,12 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner] = await Promise.all([
+    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawSessions] = await Promise.all([
       this.storage.get(STORAGE_KEYS.dedupe),
       this.bindings.load(),
       this.requests.load(),
-      this.storage.get(STORAGE_KEYS.owner)
+      this.storage.get(STORAGE_KEYS.owner),
+      this.storage.get(STORAGE_KEYS.sessions)
     ])
 
     this.dedupeMap.clear()
@@ -132,6 +139,48 @@ export class BridgeStore {
     for (const item of rawBindings) {
       if (isObject(item) && typeof item.conversationKey === 'string') {
         this.bindingsMap.set(item.conversationKey, item as unknown as ConversationBinding)
+      }
+    }
+
+    this.sessionsMap.clear()
+    if (Array.isArray(rawSessions)) {
+      for (const item of rawSessions) {
+        if (
+          isObject(item) &&
+          typeof item.conversationKey === 'string' &&
+          item.conversationKey.trim() !== '' &&
+          typeof item.chatId === 'string' &&
+          item.chatId.trim() !== '' &&
+          typeof item.botName === 'string' &&
+          item.botName.trim() !== '' &&
+          typeof item.updatedAt === 'number' &&
+          Number.isFinite(item.updatedAt)
+        ) {
+          this.sessionsMap.set(item.conversationKey, {
+            chatId: item.chatId,
+            botName: item.botName,
+            updatedAt: item.updatedAt
+          })
+        }
+      }
+    } else if (isObject(rawSessions)) {
+      for (const [conversationKey, item] of Object.entries(rawSessions)) {
+        if (
+          conversationKey.trim() !== '' &&
+          isObject(item) &&
+          typeof item.chatId === 'string' &&
+          item.chatId.trim() !== '' &&
+          typeof item.botName === 'string' &&
+          item.botName.trim() !== '' &&
+          typeof item.updatedAt === 'number' &&
+          Number.isFinite(item.updatedAt)
+        ) {
+          this.sessionsMap.set(conversationKey, {
+            chatId: item.chatId,
+            botName: item.botName,
+            updatedAt: item.updatedAt
+          })
+        }
       }
     }
 
@@ -257,6 +306,119 @@ export class BridgeStore {
     }
     await this.bindings.save(Array.from(next.values()))
     this.bindingsMap = next
+  }
+
+  getChatSession(conversationKey: string): OrcaChatSession | undefined {
+    const existing = this.sessionsMap.get(conversationKey)
+    return existing ? structuredClone(existing) : undefined
+  }
+
+  listChatSessions(): OrcaChatSessionRecord[] {
+    return Array.from(this.sessionsMap, ([conversationKey, session]) => ({
+      conversationKey,
+      ...structuredClone(session)
+    })).sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  chatSessionCount(): number {
+    return this.sessionsMap.size
+  }
+
+  /**
+   * Records or updates `conversationKey -> { chatId, botName, updatedAt }` (plus optional thread
+   * alias keys for the same Feishu topic) under LRU + KV-byte budget enforcement.
+   */
+  async upsertChatSession(
+    conversationKey: string,
+    session: OrcaChatSession,
+    aliasKeys?: readonly string[]
+  ): Promise<OrcaChatSession> {
+    return this.enqueue(async () => {
+      await this.load()
+      const clean: OrcaChatSession = {
+        chatId: session.chatId.trim(),
+        botName: session.botName.trim(),
+        updatedAt: session.updatedAt
+      }
+      const keys = Array.from(
+        new Set([conversationKey, ...(aliasKeys ?? [])].map((k) => k.trim()).filter(Boolean))
+      )
+      const next = new Map(this.sessionsMap)
+      for (const key of keys) {
+        next.set(key, structuredClone(clean))
+      }
+      await this.commitSessions(next, keys)
+      return structuredClone(clean)
+    })
+  }
+
+  async touchChatSession(conversationKey: string, updatedAt: number): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      const existing = this.sessionsMap.get(conversationKey)
+      if (existing && updatedAt > existing.updatedAt) {
+        const next = new Map(this.sessionsMap)
+        next.set(conversationKey, { ...existing, updatedAt })
+        await this.commitSessions(next, [conversationKey])
+      }
+    })
+  }
+
+  /**
+   * Removes a stale Orca Chat mapping (and any alias keys pointing to the same closed `deadChatId`).
+   */
+  async deleteChatSession(conversationKey: string, deadChatId?: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      await this.load()
+      const next = new Map(this.sessionsMap)
+      let deleted = next.delete(conversationKey)
+      if (deadChatId) {
+        for (const [key, entry] of next.entries()) {
+          if (entry.chatId === deadChatId) {
+            next.delete(key)
+            deleted = true
+          }
+        }
+      }
+      if (!deleted) return false
+      await this.commitSessions(next, [])
+      return true
+    })
+  }
+
+  private async commitSessions(
+    next: Map<string, OrcaChatSession>,
+    protectedKeys: readonly string[]
+  ): Promise<void> {
+    const entries: OrcaChatSessionRecord[] = Array.from(next, ([conversationKey, session]) => ({
+      conversationKey,
+      chatId: session.chatId,
+      botName: session.botName,
+      updatedAt: session.updatedAt
+    }))
+    const protectedSet = new Set(protectedKeys)
+    const activeKeys = new Set<string>()
+    for (const request of this.requestsMap.values()) {
+      if (request.status !== 'posted') activeKeys.add(request.conversationKey)
+    }
+    // LRU eviction: idle sessions oldest-first, then active sessions oldest-first if required by KV budget;
+    // never evict keys written in this operation unless a single entry alone exceeds the KV ceiling.
+    const evictionOrder = entries
+      .filter((item) => !protectedSet.has(item.conversationKey))
+      .sort((a, b) => {
+        const aActive = activeKeys.has(a.conversationKey) ? 1 : 0
+        const bActive = activeKeys.has(b.conversationKey) ? 1 : 0
+        if (aActive !== bActive) return aActive - bActive
+        return a.updatedAt - b.updatedAt
+      })
+    const kept = prune(entries, evictionOrder, MAX_CHAT_SESSION_ENTRIES)
+    await writeBoundedValue(this.storage, STORAGE_KEYS.sessions, kept)
+    this.sessionsMap = new Map(
+      kept.map(({ conversationKey, chatId, botName, updatedAt }) => [
+        conversationKey,
+        { chatId, botName, updatedAt }
+      ])
+    )
   }
 
   getRequest(requestId: string): BridgeRequestRecord | undefined {

@@ -63,7 +63,8 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
   const credentialsDone = Boolean(snap.appId && snap.hasAppSecret)
   const state = snap.connection.state
   const owner = snap.ownerPairing
-  return [
+  const isWebhookMode = snap.dispatchMode === 'webhook'
+  const steps: SetupStep[] = [
     {
       id: 'credentials',
       label: '飞书凭证',
@@ -94,22 +95,25 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
       hint: snap.setup.mcpLastSeenAt
         ? '已检测到 Bot 的回传工具'
         : '执行第 2 步命令；Bot 下次运行时会自动上报'
-    },
-    {
+    }
+  ]
+  if (isWebhookMode) {
+    steps.push({
       id: 'webhook',
       label: 'Webhook URL',
       done: snap.webhookConfigured,
       hint: snap.webhookConfigured ? `已保存（${snap.webhookUrlPreview}）` : '执行第 3 步命令，再粘贴 Copy URL'
-    },
-    {
-      id: 'owner',
-      label: '已认主',
-      done: Boolean(owner.ownerOpenId),
-      hint: owner.ownerOpenId
-        ? 'Owner 已绑定'
-        : owner.expectedOwnerOpenId
-          ? '等创建者第一次私聊机器人时核对账号'
-          : '生成配对码，私聊机器人发送 /pair'
-    }
-  ]
+    })
+  }
+  steps.push({
+    id: 'owner',
+    label: '已认主',
+    done: Boolean(owner.ownerOpenId),
+    hint: owner.ownerOpenId
+      ? 'Owner 已绑定'
+      : owner.expectedOwnerOpenId
+        ? '等创建者第一次私聊机器人时核对账号'
+        : '生成配对码，私聊机器人发送 /pair'
+  })
+  return steps
 }

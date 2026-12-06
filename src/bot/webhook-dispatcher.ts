@@ -19,6 +19,8 @@ export interface BotDispatchPayload {
 
 export interface BotDispatchOptions {
   webhookUrl?: string
+  /** Additional conversation_keys belonging to the same Feishu thread (e.g. root/thread aliases of a new root message). */
+  sessionAliasKeys?: string[]
 }
 
 export interface BotDispatchResult {
@@ -26,6 +28,10 @@ export interface BotDispatchResult {
   statusCode?: number
   attempts?: number
   error?: string
+  /** Resolved Orca Chat ID when dispatched in `orca-cli` mode. */
+  chatId?: string
+  /** True when a closed/missing Orca Chat was cleared and rebuilt via `--chat new`. */
+  sessionRebuilt?: boolean
 }
 
 export interface BotDispatcher {

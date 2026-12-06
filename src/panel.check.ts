@@ -63,8 +63,9 @@ export default defineCheck({
       appId: 'cli_example_app_id',
       domain: 'https://open.feishu.cn',
       targetBot: 'MyBot',
+      dispatchMode: 'orca-cli',
       webhookUrl: '',
-      botRoutes: 'Coder=https://hooks.example.test/coder',
+      botRoutes: 'Coder\nReviewer',
       allowedChatIds: 'oc_group_alpha'
     },
     secrets: {
@@ -86,6 +87,14 @@ export default defineCheck({
       [STORAGE_KEYS.dedupe]: [
         { messageId: 'om_msg_1', seenAt: NOW - 120_000 },
         { messageId: 'om_msg_2', seenAt: NOW - 60_000 }
+      ],
+      [STORAGE_KEYS.sessions]: [
+        {
+          conversationKey: 'conv_0f4c2a9e8b7d6c5a4f3e2d1c0b9a8f7e',
+          chatId: '0830a72c-19a7-4898-8489-472c00f40c06',
+          botName: 'MyBot',
+          updatedAt: NOW - 30_000
+        }
       ],
       [STORAGE_KEYS.requests]: [
         {
@@ -146,6 +155,21 @@ export default defineCheck({
           deadlineAt: NOW - 30_000
         }
       ]
+    }
+  },
+  webhook_legacy_mode: {
+    settings: {
+      autoConnect: false,
+      appId: 'cli_example_app_id',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      dispatchMode: 'webhook',
+      webhookUrl: 'https://hooks.example.test/mybot',
+      botRoutes: 'Coder=https://hooks.example.test/coder',
+      allowedChatIds: 'oc_group_alpha'
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret'
     }
   }
 })

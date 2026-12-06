@@ -33,6 +33,7 @@ import {
 import { buildAutomationCommand, buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
 import {
   DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY,
+  isDispatchMode,
   isGroupReplyMode,
   validateFileDownloadDir,
   validateFileMaxSizeMb,
@@ -526,12 +527,19 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
   const steps = buildSetupChecklist(snap)
   const remaining = steps.filter((step) => !step.done).length
   const mcpDone = steps.some((step) => step.id === 'mcp' && step.done)
+  const isWebhookMode = snap.dispatchMode === 'webhook'
   const webhookDone = snap.webhookConfigured
   const setupInfo = snap.setup
   return (
     <Card
       title="接入向导"
-      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项：插件做不了的两步给出了现成命令`}
+      description={
+        remaining === 0
+          ? '全部完成，可以在飞书里聊了'
+          : isWebhookMode
+            ? `还差 ${remaining} 项：插件做不了的两步给出了现成命令`
+            : `还差 ${remaining} 项：Orca CLI 模式免配 Webhook，仅需给 Bot 挂一次回传工具`
+      }
     >
       <Stack gap="sm">
         <List label="接入检查清单">
@@ -573,30 +581,32 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
             </Text>
           </Stack>
         </Collapsible>
-        <Collapsible title="第 3 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              在终端执行，给 {snap.targetBot} 建一条 webhook.call 自动化：
-            </Text>
-            <CodeView code={buildAutomationCommand(snap.targetBot)} language="bash" label="创建自动化命令" wrap />
-            <Text size="xs" muted>
-              然后在 Orca 里打开这条自动化的卡片，点 Copy URL，粘贴到这里。Orca 没有命令能打印这个 URL，只能手动复制。
-            </Text>
-            <Input
-              label="粘贴 Webhook URL"
-              type="password"
-              placeholder={webhookDone ? `已配置（${snap.webhookUrlPreview}），粘贴新地址可替换` : 'https://…'}
-              value={read(wizardWebhookDraftAtom)}
-              onChange={(val) => set(wizardWebhookDraftAtom, val)}
-              onSubmit={() => void handleSaveWizardWebhook()}
-            />
-            <Row gap="xs">
-              <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveWizardWebhook()}>
-                保存 Webhook URL
-              </Button>
-            </Row>
-          </Stack>
-        </Collapsible>
+        {isWebhookMode ? (
+          <Collapsible title="第 3 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                在终端执行，给 {snap.targetBot} 建一条 webhook.call 自动化：
+              </Text>
+              <CodeView code={buildAutomationCommand(snap.targetBot)} language="bash" label="创建自动化命令" wrap />
+              <Text size="xs" muted>
+                然后在 Orca 里打开这条自动化的卡片，点 Copy URL，粘贴到这里。Orca 没有命令能打印这个 URL，只能手动复制。
+              </Text>
+              <Input
+                label="粘贴 Webhook URL"
+                type="password"
+                placeholder={webhookDone ? `已配置（${snap.webhookUrlPreview}），粘贴新地址可替换` : 'https://…'}
+                value={read(wizardWebhookDraftAtom)}
+                onChange={(val) => set(wizardWebhookDraftAtom, val)}
+                onSubmit={() => void handleSaveWizardWebhook()}
+              />
+              <Row gap="xs">
+                <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveWizardWebhook()}>
+                  保存 Webhook URL
+                </Button>
+              </Row>
+            </Stack>
+          </Collapsible>
+        ) : null}
         <Text size="xs" muted>
           最后私聊机器人发一句话：一键创建者核对一致会自动认主；否则在「Owner 认主配对」里生成配对码并发送 /pair。
         </Text>
@@ -675,27 +685,59 @@ export default function LarkBotPanel() {
 
       <Card title="连接与目标 Bot" description="飞书官方长连接（免公网域名）+ /<BotName> 多 Bot 路径路由">
         <Stack gap="sm">
+          <Select
+            label="Bot 派发模式"
+            value={snap.dispatchMode}
+            disabled={busy !== null}
+            options={[
+              { value: 'orca-cli', label: 'Orca CLI 会话复用（推荐，免 Webhook）' },
+              { value: 'webhook', label: 'Webhook 自动化（兼容旧版）' }
+            ]}
+            onChange={(value) => {
+              if (!isDispatchMode(value) || value === snap.dispatchMode) return
+              void handleGroupSetting(
+                { dispatchMode: value },
+                value === 'orca-cli'
+                  ? '已切换为 Orca CLI 模式：同一飞书话题自动复用同一 Orca 会话，无需配置 Webhook URL。'
+                  : '已切换为 Webhook 模式：请确保目标 Bot 已配置 webhook.call URL。'
+              )
+            }}
+          />
           <Row justify="between" align="center">
             <Text size="sm" muted>
               默认 Orca Bot
             </Text>
             <Badge tone="accent">{snap.targetBot}</Badge>
           </Row>
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              Webhook 通道
-            </Text>
-            <Badge tone={snap.webhookConfigured ? 'success' : 'warning'}>
-              {snap.webhookConfigured ? 'Configured' : 'Not Set'}
-            </Badge>
-          </Row>
+          {snap.dispatchMode === 'webhook' ? (
+            <Row justify="between" align="center">
+              <Text size="sm" muted>
+                Webhook 通道
+              </Text>
+              <Badge tone={snap.webhookConfigured ? 'success' : 'warning'}>
+                {snap.webhookConfigured ? 'Configured' : 'Not Set'}
+              </Badge>
+            </Row>
+          ) : (
+            <Row justify="between" align="center">
+              <Text size="sm" muted>
+                派发通道
+              </Text>
+              <Badge tone="success">
+                {`Orca CLI · 话题复用${snap.stats.chatSessionsCount ? ` (${snap.stats.chatSessionsCount})` : ''}`}
+              </Badge>
+            </Row>
+          )}
           <Row justify="between" align="center" wrap>
             <Text size="sm" muted>
               已配置路由 ({snap.routes.length})
             </Text>
             <Row gap="xs" wrap>
               {snap.routes.map((route) => (
-                <Badge key={route.name} tone={route.webhookConfigured ? 'success' : 'warning'}>
+                <Badge
+                  key={route.name}
+                  tone={snap.dispatchMode === 'orca-cli' || route.webhookConfigured ? 'success' : 'warning'}
+                >
                   {`/${route.name}`}
                 </Badge>
               ))}
@@ -962,17 +1004,23 @@ export default function LarkBotPanel() {
             value={read(targetBotDraftAtom)}
             onChange={(val) => set(targetBotDraftAtom, val)}
           />
-          <Input
-            label="Orca Bot Webhook URL"
-            type="password"
-            placeholder={
-              snap.webhookConfigured
-                ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
-                : '粘贴 Bot 自动化卡片 Copy URL'
-            }
-            value={read(webhookDraftAtom)}
-            onChange={(val) => set(webhookDraftAtom, val)}
-          />
+          {snap.dispatchMode === 'webhook' ? (
+            <Input
+              label="Orca Bot Webhook URL"
+              type="password"
+              placeholder={
+                snap.webhookConfigured
+                  ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
+                  : '粘贴 Bot 自动化卡片 Copy URL'
+              }
+              value={read(webhookDraftAtom)}
+              onChange={(val) => set(webhookDraftAtom, val)}
+            />
+          ) : (
+            <Text size="xs" muted>
+              当前为 Orca CLI 模式：无需填写 Webhook URL；如需多 Bot 路由，在插件设置 Additional Bot Routes 中直接填写 Bot 名称即可。
+            </Text>
+          )}
           <Input
             label="Request Timeout (s)"
             placeholder="600"

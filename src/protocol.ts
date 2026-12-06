@@ -7,6 +7,7 @@ export type SettingsPatch = Partial<
     | 'appId'
     | 'domain'
     | 'targetBot'
+    | 'dispatchMode'
     | 'webhookUrl'
     | 'botRoutes'
     | 'allowedChatIds'

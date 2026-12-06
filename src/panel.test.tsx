@@ -20,6 +20,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       callbackUrl: 'http://127.0.0.1:41937'
     },
     targetBot: 'MyBot',
+    dispatchMode: 'orca-cli',
     appId: 'cli_demo_app',
     domain: 'https://open.feishu.cn',
     hasAppSecret: false,
@@ -430,8 +431,8 @@ test('one-click creation with credentials configured asks to replace explicitly;
   assert.deepEqual(view.refusals, [])
 })
 
-test('setup wizard: checklist, ready-to-paste commands with the real plugin path, placeholder fallback, and webhook paste', async () => {
-  let state = makeSnapshot({ webhookConfigured: false, webhookUrlPreview: '', routes: [] })
+test('setup wizard (webhook mode): checklist, ready-to-paste commands with the real plugin path, placeholder fallback, and webhook paste', async () => {
+  let state = makeSnapshot({ dispatchMode: 'webhook', webhookConfigured: false, webhookUrlPreview: '', routes: [] })
   const patches: unknown[] = []
   const host = mockHost({
     requests: {
@@ -482,6 +483,7 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   await view.post(
     'bridge.snapshot',
     makeSnapshot({
+      dispatchMode: 'webhook',
       targetBot: 'My Bot',
       setup: { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved', mcpLastSeenAt: 1_795_666_900_000 }
     })
@@ -563,6 +565,84 @@ test('file download card displays defaults, validates path/size/retention client
   assert.equal(view.valueOf({ label: 'Download Directory' }), '/data/lark-files')
   assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '50')
   assert.equal(view.valueOf({ label: 'File Retention (days)' }), '0')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('orca-cli mode setup wizard and route badges never block on missing webhookUrl, and dispatchMode select updates settings', async () => {
+  let state = makeSnapshot({
+    dispatchMode: 'orca-cli',
+    appId: 'cli_ready_app',
+    hasAppSecret: true,
+    webhookConfigured: false,
+    webhookUrlPreview: '',
+    connection: {
+      state: 'connected',
+      since: 1_795_666_800_000,
+      transportKind: 'direct',
+      callbackUrl: 'http://127.0.0.1:41937'
+    },
+    routes: [
+      { name: 'MyBot', webhookConfigured: false, webhookUrlPreview: '', isDefault: true },
+      { name: 'Coder', webhookConfigured: false, webhookUrlPreview: '', isDefault: false }
+    ],
+    ownerPairing: {
+      ownerOpenId: 'ou_…1234',
+      ownerDmChatId: 'oc_…5678',
+      pairedAt: 1_795_666_810_000
+    },
+    setup: {
+      pluginDir: '/opt/orca-lark-bot',
+      mcpBridgePath: '/opt/orca-lark-bot/scripts/mcp-bridge.mjs',
+      pluginDirSource: 'module',
+      mcpLastSeenAt: 1_795_666_820_000
+    },
+    stats: {
+      totalRequests: 2,
+      inFlight: 0,
+      completed: 2,
+      failedOrTimeout: 0,
+      notifications: 0,
+      dedupedMessages: 2,
+      bindingsCount: 1,
+      chatSessionsCount: 3
+    }
+  })
+  const patches: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch } as typeof state
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // In orca-cli mode, all 4 checklist items are done even with webhookConfigured: false!
+  assert.ok(view.find({ text: /全部完成，可以在飞书里聊了/ }))
+  assert.equal(view.find({ type: 'ListItem', label: 'Webhook URL' }), null)
+  assert.equal(view.find({ label: '粘贴 Webhook URL' }), null)
+  assert.equal(view.find({ label: 'Orca Bot Webhook URL' }), null)
+  assert.ok(view.find({ text: 'Orca CLI · 话题复用 (3)' }))
+
+  // URL-less routes render with 'success' tone (not 'warning') in orca-cli mode.
+  const coderBadge = view.find({ type: 'Badge', text: '/Coder' })
+  assert.ok(coderBadge)
+  assert.equal(coderBadge.props.tone, 'success')
+
+  // Switching Bot 派发模式 updates settings immediately and reveals webhook configuration UI.
+  assert.equal(view.valueOf({ label: 'Bot 派发模式' }), 'orca-cli')
+  await view.select({ label: 'Bot 派发模式' }, 'webhook')
+  assert.deepEqual(patches, [{ dispatchMode: 'webhook' }])
+  assert.equal(view.valueOf({ label: 'Bot 派发模式' }), 'webhook')
+  assert.ok(view.find({ type: 'ListItem', label: 'Webhook URL' }))
+  assert.ok(view.find({ label: 'Orca Bot Webhook URL' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

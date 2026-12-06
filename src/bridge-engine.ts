@@ -190,7 +190,8 @@ export class BridgeEngine {
     const { defaultRoute, routes } = resolveBotRoutes({
       targetBot: settings.targetBot,
       webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
+      botRoutes: settings.botRoutes,
+      dispatchMode: settings.dispatchMode
     })
     const requests = this.store.listRequests(50)
     // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
@@ -242,6 +243,7 @@ export class BridgeEngine {
     const snapshot: BridgeSnapshot = {
       connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
       targetBot: defaultRoute.name,
+      dispatchMode: settings.dispatchMode,
       appId: settings.appId,
       domain: settings.domain,
       hasAppSecret: this.hasAppSecret(),
@@ -272,7 +274,8 @@ export class BridgeEngine {
         failedOrTimeout,
         notifications,
         dedupedMessages: this.store.dedupeCount(),
-        bindingsCount: this.store.listBindings().length
+        bindingsCount: this.store.listBindings().length,
+        chatSessionsCount: this.store.chatSessionCount()
       }
     }
     return JSON.parse(JSON.stringify(snapshot)) as BridgeSnapshot
@@ -342,7 +345,8 @@ export class BridgeEngine {
     const { defaultRoute, routes } = resolveBotRoutes({
       targetBot: settings.targetBot,
       webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
+      botRoutes: settings.botRoutes,
+      dispatchMode: settings.dispatchMode
     })
     const transport = this.getTransport()
     const conn = this.getConnectionSnapshot()
@@ -620,7 +624,40 @@ export class BridgeEngine {
       return { handled: true, reason: 'already_settled', requestId }
     }
 
-    // Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
+    // For a top-level group message that just opened a Feishu thread, register root/thread alias
+    // keys so subsequent replies inside that thread reuse the exact same Orca Chat session.
+    const sessionAliasKeys: string[] = []
+    if (msg.chatType === 'group' && !msg.threadId && !msg.rootId) {
+      const settingsNow = this.getSettings()
+      sessionAliasKeys.push(
+        buildConversationKey({
+          domain: settingsNow.domain,
+          appId: settingsNow.appId,
+          targetBot,
+          chatId: msg.chatId,
+          chatType: msg.chatType,
+          rootId: msg.messageId,
+          messageId: msg.messageId
+        }).conversationKey
+      )
+      const latestThreadId = this.store.getRequest(requestId)?.threadId
+      if (latestThreadId) {
+        sessionAliasKeys.push(
+          buildConversationKey({
+            domain: settingsNow.domain,
+            appId: settingsNow.appId,
+            targetBot,
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            threadId: latestThreadId,
+            rootId: msg.messageId,
+            messageId: msg.messageId
+          }).conversationKey
+        )
+      }
+    }
+
+    // Dispatch to Orca Bot (Orca CLI session reuse or legacy webhook.call) with opaque request_id.
     const dispatchRes = await this.getDispatcher().dispatch(
       {
         request_id: requestId,
@@ -633,7 +670,10 @@ export class BridgeEngine {
         text: promptForBot,
         received_at: new Date(currentNow).toISOString()
       },
-      { webhookUrl: decision.webhookUrl }
+      {
+        webhookUrl: decision.webhookUrl,
+        sessionAliasKeys: sessionAliasKeys.length > 0 ? sessionAliasKeys : undefined
+      }
     )
 
     if (!dispatchRes.accepted) {

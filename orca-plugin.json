@@ -82,9 +82,24 @@
         "placeholder": "MyBot"
       },
       {
+        "key": "dispatchMode",
+        "title": "Orca Bot Dispatch Mode",
+        "description": "How Feishu messages reach your local Orca Bot: Orca CLI per-topic session reuse (default, no Webhook URL needed) or legacy webhook.call HTTP POST.",
+        "type": "string",
+        "default": "orca-cli",
+        "enum": [
+          "orca-cli",
+          "webhook"
+        ],
+        "enumLabels": [
+          "Orca CLI — One Feishu Topic = One Orca Chat (recommended)",
+          "Webhook — Legacy webhook.call HTTP POST"
+        ]
+      },
+      {
         "key": "webhookUrl",
         "title": "Orca Bot Webhook URL",
-        "description": "Default Webhook URL copied from the target Bot's webhook.call automation card in Orca.",
+        "description": "Not required in Orca CLI mode. In Webhook mode, paste the default Webhook URL copied from the target Bot's webhook.call automation card in Orca.",
         "type": "string",
         "default": "",
         "placeholder": "https://..."
@@ -92,11 +107,11 @@
       {
         "key": "botRoutes",
         "title": "Additional Bot Routes",
-        "description": "Optional /<BotName> routes for multi-bot dispatch, one per line as BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
+        "description": "Optional /<BotName> routes for multi-bot dispatch. In Orca CLI mode, list Bot names directly (one per line, comma-separated, or JSON [\"Coder\",\"Reviewer\"]); in Webhook mode, use BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
         "type": "string",
         "default": "",
         "multiline": true,
-        "placeholder": "Coder=https://...\nReviewer=https://..."
+        "placeholder": "Coder\nReviewer"
       },
       {
         "key": "allowedChatIds",

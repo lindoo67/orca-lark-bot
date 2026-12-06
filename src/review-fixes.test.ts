@@ -32,6 +32,7 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     appId: 'cli_test',
     domain: 'https://open.feishu.cn',
     targetBot: 'Agent',
+    dispatchMode: 'webhook',
     webhookUrl: 'https://orca.local/webhook/agent',
     botRoutes: '',
     allowedChatIds: GROUP,

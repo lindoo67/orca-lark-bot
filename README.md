@@ -6,12 +6,12 @@
 | :---: | :---: |
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
-- **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
+- **一飞书话题一 Orca 会话复用（默认 `orca-cli` 模式，兼容 `webhook` 模式）**：默认通过本机 `orca orchestration send` 将飞书话题/私聊直接投递到目标 Orca Bot（**免配置 Webhook 自动化与 URL**）：首次消息自动 `--chat new` 新建专属会话并持久化 `conversationKey -> chatId`，同话题后续追问自动携带 `--chat <chatId>` 复用原 Orca 会话（若原会话已关闭/不存在则自动重建）；同时完整保留原 `webhook.call` HTTP POST 模式（`dispatchMode = webhook`）无损兼容。Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
-- **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
+- **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot（`orca-cli` 模式下仅填 Bot 名即可路由，无需任何 URL）。
 - **跨会话上下文与附件自动落盘**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。私聊直发、引用消息与合并转发子消息中的**日志文件 / 压缩包 / 图片 / 音视频附件**自动通过飞书 `im:resource` 接口流式下载到本机只读文件（严格清洗文件名防路径穿越，单文件大小上限熔断，过期自动清理），并将本地绝对路径附给 Orca Bot；缺失权限或超限时优雅降级为中文提示，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
 - **群聊进阶（均为 opt-in）**：Owner 可在白名单群内免 `@机器人` 直接发送 `/<BotName> <需求>`；群聊请求的进度与结果可改为**私密回复到 Owner 私聊**（附「回到来源群聊」AppLink 跳转按钮），群内不留痕。
-- **一键创建飞书机器人 + 接入向导**：面板里点一下、在飞书里确认一次，即自动创建最小权限的机器人应用、写入 App ID / Secret 并连上长连接，创建者首次私聊时核对账号后自动认主；Orca 侧插件做不了的两步（给 Bot 挂 MCP 工具、建 webhook 自动化）由「接入向导」给出填好插件目录和 Bot 名的现成命令。
+- **一键创建飞书机器人 + 接入向导**：面板里点一下、在飞书里确认一次，即自动创建最小权限的机器人应用、写入 App ID / Secret 并连上长连接，创建者首次私聊时核对账号后自动认主；Orca 侧在默认 `orca-cli` 模式下只需执行一条给 Bot 挂 MCP 工具的现成命令即可开聊。
 - **零运行时依赖分发**：内置基于 Node 原生 `WebSocket`/`fetch` 的飞书 `pbbp2.Frame` 长连接与 IM OpenAPI 客户端（不提交 `node_modules`，也支持动态适配 `@larksuiteoapi/node-sdk`）。
 - **安全边界**：私聊 6 位随机配对码认主（10 分钟有效、5 次错误作废；已配对 Owner 再次发 `/pair` 自动拦截提示不唤醒 Bot），一键创建只“预绑定”创建者账号、必须由该账号本人首次私聊核对一致才算认主、Owner 私聊直通、opt-in 白名单群触发、`App Secret` 加密存储于 Orca `secrets:own`（面板保存凭证/配置后自动重连）；主动推送仅能发往已认主 Owner 的私聊与当前仍在白名单内的群。
 
@@ -81,11 +81,16 @@ orca plugin dev load ./orca-lark-bot --json
 
 ## 3. 接入 Orca Bot 并完成认主（面板「接入向导」）
 
-面板里的「**接入向导**」会列一份检查清单（飞书凭证 / 长连接 / MCP 工具 / Webhook URL / 已认主），并把下面两条插件自己做不了的命令（Orca 插件 API 不能给 Bot 挂工具，也不能创建 webhook 自动化）**预先填好插件目录和 Bot 名**，复制到终端执行即可：
+插件支持两种派发模式（可在右侧面板 **Bot 派发模式** 或设置 `dispatchMode` 随时切换）：
+
+- **`orca-cli`（默认推荐：一飞书话题一 Orca 会话）**：通过本机 `orca orchestration send --to bot:<BotName>` 直接投递消息（正文附带完整的 `lark-bridge` MCP 回写契约，通过 `stdin` `--body-file -` 传输），**完全不需要创建 `webhook.call` 自动化或复制粘贴 Webhook URL**。首次话题请求自动 `--chat new` 建会话并记住 `chatId`，同话题后续追问自动 `--chat <chatId>` 进入同一会话保持上下文连续；若原 Orca 会话被关闭或清理，插件自动清除旧映射并重建新会话。
+- **`webhook`（兼容旧版）**：保留原 `webhook.call` HTTP POST 派发逻辑（每次请求触发一条独立自动化运行，需在面板粘贴自动化卡片上的 Copy URL）。
+
+面板里的「**接入向导**」会根据当前派发模式展示检查清单（`orca-cli` 模式仅需：飞书凭证 / 长连接 / MCP 工具 / 已认主，不会卡在缺少 `webhookUrl`）：
 
 - 插件目录由运行中的 Worker 推算，并在磁盘上核验（`orca-plugin.json` 的 id 和 `scripts/mcp-bridge.mjs` 都对得上才采用）；核验不了时命令里显示 `<PLUGIN_DIR>` 占位符，并提示你替换。
 - 执行 Step 1 后，Bot 下次启动 MCP 工具时会自动向插件报到（或者 Bot 第一次回调时），清单里的「MCP 工具」随即变为完成。
-- Orca 没有任何命令能打印 webhook URL：执行 Step 2 后，仍需在 Orca 里这条自动化的卡片上点 **Copy URL**，粘贴到向导的「粘贴 Webhook URL」并保存。URL 只保存在插件设置里，面板只显示脱敏预览。
+- 仅当切换到 `webhook` 模式时，才需要执行可选的 Step 2 并在 Orca 自动化卡片上点 **Copy URL** 粘贴到面板（URL 只保存在插件设置里，面板只显示脱敏预览）。
 
 手动执行时，把命令中的 `<BotName>` 换成本机 Orca Bot 名称（例如 `MyBot`），`<PLUGIN_DIR>` 换成插件目录（路径含空格时保留单引号）：
 
@@ -95,7 +100,7 @@ orca plugin dev load ./orca-lark-bot --json
 orca bot tools add "node '<PLUGIN_DIR>/scripts/mcp-bridge.mjs'" --name lark-bridge --bot <BotName> --json
 ```
 
-### Step 2：创建 Bot `webhook.call` 自动化并复制 URL（一次性）
+### Step 2（仅 `dispatchMode = webhook` 兼容模式需要）：创建 Bot `webhook.call` 自动化并复制 URL（一次性）
 
 ```sh
 orca automations create \
@@ -136,7 +141,7 @@ orca automations create \
 ### Step 3：面板录入凭证 + Owner 认主
 
 1. 打开 Orca 右侧边栏 **`Lark Bot`** 面板；
-2. 填入 **Feishu App ID**、**Target Orca Bot**（例如 `MyBot`）、粘贴上一步复制的 **Orca Bot Webhook URL**，点击「保存基础配置」（用一键创建时 App ID 已自动填好，Webhook URL 也可以在接入向导里粘贴）；
+2. 填入 **Feishu App ID**、**Target Orca Bot**（例如 `MyBot`；仅在 `webhook` 模式下还需粘贴 **Orca Bot Webhook URL**），点击「保存基础配置」（用一键创建时 App ID 已自动填好）；
 3. 输入 **Feishu App Secret** 并点击「保存 Secret」（加密写入 `secrets:own`，凭证就绪后自动触发长连接重连；用一键创建时可跳过）；
 4. 认主（确认顶部状态为 **`Online`**）：
    - **一键创建的应用**：插件记下了创建者账号（面板显示 `Awaiting First DM`）。创建者第一次私聊机器人时，只有发送者的 open_id 与创建者完全一致，才自动完成认主（已实测：创建者本人第一次私聊即自动认主；这条消息不会唤醒 Bot，按提示重新发送需求即可）。其他账号私聊不会被认主，面板会提示改用配对码；
@@ -147,7 +152,16 @@ orca automations create \
 
 ### 多 Bot 路由配置（可选）
 
-在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 中按每行一条或 JSON 对象配置额外 Bot：
+在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 中配置额外 Bot（也记得给每个额外 Bot 挂一次 `lark-bridge` MCP 工具）：
+
+- **`orca-cli` 模式（默认，无需 URL）**：按每行一个、逗号分隔或 JSON 数组直接填写 Bot 名称即可：
+
+```text
+Coder
+Reviewer
+```
+
+- **`webhook` 模式**：按每行 `BotName=WebhookURL` 或 JSON 对象配置：
 
 ```text
 Coder=https://<webhook-url-for-coder>

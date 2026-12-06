@@ -4,7 +4,7 @@ import { BridgeEngine } from './bridge-engine'
 import { STORAGE_VALUE_BYTES } from './bounded-storage'
 import { buildAppScope } from './guard'
 import { MockLarkTransport } from './mock-transport'
-import { BridgeStore, STORAGE_KEYS } from './store'
+import { BridgeStore, MAX_CHAT_SESSION_ENTRIES, STORAGE_KEYS } from './store'
 import type { BridgeRequestRecord, BridgeSettings, ConversationBinding } from './types'
 
 const ORCA_VALUE_LIMIT = 262_144
@@ -14,6 +14,7 @@ const SETTINGS: BridgeSettings = {
   appId: 'cli_fixture',
   domain: 'https://open.feishu.cn',
   targetBot: 'Agent',
+  dispatchMode: 'webhook',
   webhookUrl: 'https://example.com/bridge',
   botRoutes: '',
   allowedChatIds: 'oc_group',
@@ -261,4 +262,78 @@ test('binding LRU preserves active and recent routes when the retained mappings 
   assert.deepEqual(restored.getBinding(latest.conversationKey), latest)
   assert.equal(restored.getBinding(DM.conversationKey), undefined)
   assertBudget(h.writes)
+})
+
+test('chat session map enforces LRU capacity, protects active conversations, rolls back failed writes, and stays within KV budget', async () => {
+  const h = harness([request('req_active')])
+
+  // 1. Populate MAX_CHAT_SESSION_ENTRIES sessions (including GROUP.conversationKey which has an active request
+  //    with oldest timestamp, plus idle sessions).
+  await h.store.upsertChatSession(GROUP.conversationKey, {
+    chatId: 'chat_active_group',
+    botName: 'Agent',
+    updatedAt: NOW - 5_000
+  })
+  for (let i = 0; i < MAX_CHAT_SESSION_ENTRIES - 1; i++) {
+    await h.store.upsertChatSession(`conv_idle_${i}`, {
+      chatId: `chat_idle_${i}`,
+      botName: 'Agent',
+      updatedAt: NOW + i
+    })
+  }
+  assert.equal(h.store.chatSessionCount(), MAX_CHAT_SESSION_ENTRIES)
+
+  // Touching conv_idle_0 refreshes its LRU timestamp above conv_idle_1, so conv_idle_1 becomes the oldest idle entry.
+  await h.store.touchChatSession('conv_idle_0', NOW + 10_000)
+  await h.store.upsertChatSession('conv_brand_new', {
+    chatId: 'chat_brand_new',
+    botName: 'Coder',
+    updatedAt: NOW + 10_001
+  })
+  assert.equal(h.store.chatSessionCount(), MAX_CHAT_SESSION_ENTRIES)
+  assert.equal(h.store.getChatSession('conv_idle_1'), undefined, 'oldest idle session evicted first')
+  assert.ok(h.store.getChatSession('conv_idle_0'), 'touched session retained')
+  assert.equal(
+    h.store.getChatSession(GROUP.conversationKey)?.chatId,
+    'chat_active_group',
+    'active in-flight request conversation protected over idle sessions'
+  )
+
+  // 2. Failed write rolls back memory so in-memory map matches persisted storage.
+  h.faults.add(STORAGE_KEYS.sessions)
+  await assert.rejects(
+    h.store.upsertChatSession('conv_fault', {
+      chatId: 'chat_fault',
+      botName: 'Agent',
+      updatedAt: NOW + 20_000
+    })
+  )
+  assert.equal(h.store.getChatSession('conv_fault'), undefined)
+
+  // 3. Oversized entries exceeding STORAGE_VALUE_BYTES before reaching 500 entries are pruned by byte budget.
+  const hugeSessions = Array.from({ length: 320 }, (_, i) => ({
+    conversationKey: `conv_big_${i}`,
+    chatId: `chat_${i}_${'会话'.repeat(90)}`,
+    botName: `Bot_${'名'.repeat(40)}`,
+    updatedAt: NOW + i
+  }))
+  const oversized = json(hugeSessions)
+  assert.ok(bytes(oversized) > STORAGE_VALUE_BYTES && bytes(oversized) < ORCA_VALUE_LIMIT)
+  const h2 = harness()
+  h2.data.set(STORAGE_KEYS.sessions, oversized)
+  await h2.store.upsertChatSession('conv_after_oversized', {
+    chatId: 'chat_latest',
+    botName: 'Agent',
+    updatedAt: NOW + 99_999
+  })
+  assert.ok(h2.store.chatSessionCount() < 320, 'pruned below MAX_CHAT_SESSION_ENTRIES to honor KV byte budget')
+  assert.equal(h2.store.getChatSession('conv_big_0'), undefined)
+  assert.equal(h2.store.getChatSession('conv_after_oversized')?.chatId, 'chat_latest')
+
+  const restored = new BridgeStore(h2.storage)
+  await restored.load()
+  assert.equal(restored.getChatSession('conv_after_oversized')?.chatId, 'chat_latest')
+
+  assertBudget(h.writes)
+  assertBudget(h2.writes)
 })
