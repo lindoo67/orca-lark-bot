@@ -529,7 +529,7 @@ test('file download card displays defaults, validates path/size/retention client
 
   view = await mount(panel, { host })
   assert.ok(view.find({ text: 'im:resource' }))
-  assert.ok(view.find({ text: /0400 只读权限/ }))
+  assert.ok(view.find({ text: /0444 只读权限/ }))
   assert.equal(view.valueOf({ label: 'Download Directory' }), '')
   assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '20')
   assert.equal(view.valueOf({ label: 'File Retention (days)' }), '7')

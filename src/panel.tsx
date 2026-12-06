@@ -828,7 +828,7 @@ export default function LarkBotPanel() {
             onChange={(val) => set(fileRetentionDraftAtom, val)}
           />
           <Text size="xs" muted>
-            文件名经过严格清洗并设置 0400 只读权限；保留天数填 0 关闭自动清理（清理仅作用于插件生成的 lark-* 文件）。
+            附件按 Bot / 会话分层隔离，保留原文件名（同会话重名自动加序号后缀）并设为 0444 只读权限；保留天数填 0 关闭自动清理（清理仅作用于插件受管的 lark-* 目录与文件）。
           </Text>
           <Row gap="xs">
             <Button

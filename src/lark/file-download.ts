@@ -1,10 +1,9 @@
 // Zero-dependency Feishu IM attachment downloader (`im:resource`) with strict filename
-// sanitization, directory containment, read-only persistence, byte-ceiling streaming,
-// optional retention cleanup, and graceful Chinese degradation notes.
+// sanitization, per-Bot / per-session directory isolation, read-only (0444) persistence,
+// byte-ceiling streaming, recursive retention cleanup, and Chinese degradation notes.
 
 import { randomBytes } from 'node:crypto'
 import {
-  access,
   chmod,
   link,
   lstat,
@@ -13,6 +12,7 @@ import {
   readdir,
   realpath,
   rename,
+  rmdir,
   unlink,
   type FileHandle
 } from 'node:fs/promises'
@@ -36,6 +36,9 @@ import {
 } from './types'
 
 export const FILE_NAME_PREFIX = 'lark-'
+export const DEFAULT_BOT_DIR_NAME = 'default-bot'
+export const DEFAULT_SESSION_DIR_SUFFIX = 'default-session'
+export const DOWNLOAD_FILE_MODE = 0o444
 const TMP_NAME_PREFIX = 'lark-tmp-'
 export const PART_SUFFIX = '.part'
 export const MAX_FILES_PER_REQUEST = 10
@@ -45,6 +48,9 @@ export const FILE_CONTEXT_TIMEOUT_MS = 20_000
 const STALE_PART_MAX_AGE_MS = 60 * 60 * 1000
 const CLEANUP_THROTTLE_MS = 60 * 60 * 1000
 const MAX_SAFE_NAME_UTF8_BYTES = 140
+const MAX_SAFE_SEGMENT_UTF8_BYTES = 64
+const MAX_COLLISION_ATTEMPTS = 10_000
+const MAX_MANAGED_SUBTREE_DEPTH = 4
 const DAY_MS = 24 * 60 * 60 * 1000
 
 const textEncoder = new TextEncoder()
@@ -311,6 +317,12 @@ export function sanitizeFileName(rawName: string | undefined, fallbackExt = ''):
     cleaned = `file_${cleaned}`
   }
 
+  // Never allow a finalized download filename to end with `.part` (reserved for incomplete temp files).
+  if (cleaned.toLowerCase().endsWith(PART_SUFFIX)) {
+    cleaned = `${cleaned.slice(0, cleaned.length - PART_SUFFIX.length).replace(/[._\s]+$/, '')}_part`
+      .replace(/^[._-]+/, '')
+  }
+
   if (!cleaned) {
     return `attachment${normFallback}`
   }
@@ -324,6 +336,62 @@ export function sanitizeFileName(rawName: string | undefined, fallbackExt = ''):
   stem = truncateUtf8Runes(stem, stemBudget).replace(/[._\s]+$/, '')
   if (!stem) stem = 'attachment'
   return `${stem}${ext}`
+}
+
+function sanitizePathSegment(
+  rawSegment: string | undefined,
+  fallback: string,
+  maxBytes = MAX_SAFE_SEGMENT_UTF8_BYTES,
+  reservedPrefix = 'seg'
+): string {
+  let cleaned = (rawSegment ?? '')
+    .replace(
+      /[\u0000-\u001f\u007f-\u009f\r\n\u0085\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,
+      ''
+    )
+    .replace(/[/\\:*?"<>|[\]]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._-]+/, '')
+    .replace(/[._\s-]+$/, '')
+
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(cleaned)) {
+    cleaned = `${reservedPrefix}_${cleaned}`
+  }
+
+  cleaned = truncateUtf8Runes(cleaned, maxBytes).replace(/[._\s-]+$/, '')
+  return cleaned || fallback
+}
+
+/**
+ * Sanitizes `targetBot` into a single safe directory name (`<safeBotName>`), falling back to
+ * `default-bot` when blank or composed solely of unsafe/traversal characters.
+ */
+export function sanitizeBotDirName(targetBot: string | undefined): string {
+  return sanitizePathSegment(targetBot, DEFAULT_BOT_DIR_NAME, MAX_SAFE_SEGMENT_UTF8_BYTES, 'bot')
+}
+
+/**
+ * Builds the plugin-managed session directory name `lark-<safeSessionDir>` from an opaque
+ * `conversationKey` (or sanitized session identifier), falling back to `lark-default-session`.
+ */
+export function buildSessionDirName(sessionKey: string | undefined): string {
+  const cleaned = sanitizePathSegment(sessionKey, '', MAX_SAFE_SEGMENT_UTF8_BYTES, 'session')
+    .replace(/^(?:lark(?:$|[-_]+))+/i, '')
+    .replace(/^[._-]+/, '')
+    .replace(/[._\s-]+$/, '')
+  return `${FILE_NAME_PREFIX}${cleaned || DEFAULT_SESSION_DIR_SUFFIX}`
+}
+
+/**
+ * Preserves `safeName` for `attemptIndex === 1` (`kernel.log`) and appends `-${attemptIndex}` before
+ * the extension on same-session filename collisions (`kernel-2.log`, `deep-crash-2.tar.gz`, `Makefile-2`).
+ */
+export function buildCollisionFileName(safeName: string, attemptIndex: number): string {
+  if (attemptIndex <= 1) return safeName
+  const { stem, ext } = splitStemAndExt(safeName)
+  return `${stem}-${attemptIndex}${ext}`
 }
 
 /** Extracts `filename*` (RFC 5987 UTF-8) or `filename` from a Content-Disposition header. */
@@ -454,19 +522,6 @@ export function assertContainedInDir(realBaseDir: string, candidatePath: string)
   ) {
     throw new Error('Path traversal blocked: target escapes download directory')
   }
-}
-
-function formatUtcStamp(nowMs: number): string {
-  const d = new Date(nowMs)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(
-    d.getUTCHours()
-  )}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
-}
-
-function buildUniqueDiskName(safeName: string, nowMs: number): string {
-  const rand = randomBytes(4).toString('hex')
-  return `${FILE_NAME_PREFIX}${formatUtcStamp(nowMs)}-${rand}-${safeName}`
 }
 
 export function formatFileSize(bytes: number): string {
@@ -769,41 +824,168 @@ function wrapReaderAsStream(
   })
 }
 
-async function moveTempToUniqueFinal(
-  realBaseDir: string,
-  tmpPath: string,
-  safeName: string,
-  nowMs: number
+/**
+ * Tracks directories with an in-flight download in this process so background `cleanupExpiredDownloads`
+ * never prunes a freshly created empty directory right before `.part` is opened inside it.
+ */
+const activeDownloadDirRefCounts = new Map<string, number>()
+
+function acquireActiveDir(dirPath: string, tracked: string[]): void {
+  const normalized = resolve(dirPath)
+  activeDownloadDirRefCounts.set(normalized, (activeDownloadDirRefCounts.get(normalized) ?? 0) + 1)
+  tracked.push(normalized)
+}
+
+function releaseActiveDirs(tracked: readonly string[]): void {
+  for (const dirPath of tracked) {
+    const next = (activeDownloadDirRefCounts.get(dirPath) ?? 1) - 1
+    if (next <= 0) activeDownloadDirRefCounts.delete(dirPath)
+    else activeDownloadDirRefCounts.set(dirPath, next)
+  }
+}
+
+function isDirActivelyInUse(dirPath: string): boolean {
+  return (activeDownloadDirRefCounts.get(resolve(dirPath)) ?? 0) > 0
+}
+
+interface VerifiedDownloadDirs {
+  realRootDir: string
+  realBotDir: string
+  realSessionDir: string
+}
+
+async function ensureSafeChildDir(
+  parentRealDir: string,
+  segment: string,
+  trackedActive: string[]
 ): Promise<string> {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const diskName = buildUniqueDiskName(safeName, nowMs)
-    const finalPath = resolve(realBaseDir, diskName)
-    assertContainedInDir(realBaseDir, finalPath)
-    try {
-      await link(tmpPath, finalPath)
-      await unlink(tmpPath).catch(() => undefined)
-      return finalPath
-    } catch (err) {
-      const code = (err as { code?: string } | undefined)?.code
-      if (code === 'EEXIST') continue
-      if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-        const exists = await access(finalPath).then(
-          () => true,
-          () => false
-        )
-        if (exists) continue
-        await rename(tmpPath, finalPath)
-        return finalPath
-      }
-      throw err
+  const candidate = resolve(parentRealDir, segment)
+  assertContainedInDir(parentRealDir, candidate)
+  acquireActiveDir(candidate, trackedActive)
+  await mkdir(candidate, { recursive: false, mode: 0o755 }).catch((err: unknown) => {
+    if ((err as { code?: string } | undefined)?.code !== 'EEXIST') throw err
+  })
+  const st = await lstat(candidate)
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('Path traversal blocked: symlink or non-directory in download hierarchy')
+  }
+  const realChild = await realpath(candidate)
+  assertContainedInDir(parentRealDir, realChild)
+  if (realChild !== candidate) {
+    acquireActiveDir(realChild, trackedActive)
+  }
+  return realChild
+}
+
+async function ensureSafeDownloadHierarchy(
+  downloadDir: string,
+  safeBotName: string,
+  sessionDirName: string,
+  trackedActive: string[]
+): Promise<VerifiedDownloadDirs> {
+  const resolvedRoot = resolveDownloadDir(downloadDir)
+  const existingRootStat = await lstat(resolvedRoot).catch(() => null)
+  if (existingRootStat && (existingRootStat.isSymbolicLink() || !existingRootStat.isDirectory())) {
+    throw new Error('Path traversal blocked: download root is a symlink or non-directory')
+  }
+  await mkdir(resolvedRoot, { recursive: true, mode: 0o700 })
+  const rootStat = await lstat(resolvedRoot)
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error('Path traversal blocked: download root is a symlink or non-directory')
+  }
+  const realRootDir = await realpath(resolvedRoot)
+  const realBotDir = await ensureSafeChildDir(realRootDir, safeBotName, trackedActive)
+  const realSessionDir = await ensureSafeChildDir(realBotDir, sessionDirName, trackedActive)
+  return { realRootDir, realBotDir, realSessionDir }
+}
+
+async function tryRemoveEmptyManagedDir(parentRealDir: string, dirPath: string): Promise<boolean> {
+  assertContainedInDir(parentRealDir, dirPath)
+  if (isDirActivelyInUse(dirPath)) return false
+  const st = await lstat(dirPath)
+  if (st.isSymbolicLink() || !st.isDirectory()) return false
+  const realDir = await realpath(dirPath)
+  assertContainedInDir(parentRealDir, realDir)
+  if (isDirActivelyInUse(realDir)) return false
+  const remaining = await readdir(realDir)
+  if (remaining.length > 0) return false
+  await rmdir(dirPath)
+  return true
+}
+
+const sessionPublishLocks = new Map<string, Promise<unknown>>()
+
+async function withSessionPublishLock<T>(dirKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = sessionPublishLocks.get(dirKey) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolveGate) => {
+    release = resolveGate
+  })
+  const current = prev.then(
+    () => gate,
+    () => gate
+  )
+  sessionPublishLocks.set(dirKey, current)
+  await prev.catch(() => undefined)
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (sessionPublishLocks.get(dirKey) === current) {
+      sessionPublishLocks.delete(dirKey)
     }
   }
-  throw new Error('Could not allocate collision-free filename in download directory')
+}
+
+async function moveTempToUniqueFinal(
+  realSessionDir: string,
+  tmpPath: string,
+  safeName: string
+): Promise<{ finalPath: string; fileName: string }> {
+  return withSessionPublishLock(realSessionDir, async () => {
+    for (let attempt = 1; attempt <= MAX_COLLISION_ATTEMPTS; attempt++) {
+      const diskName = buildCollisionFileName(safeName, attempt)
+      const finalPath = resolve(realSessionDir, diskName)
+      assertContainedInDir(realSessionDir, finalPath)
+      try {
+        await link(tmpPath, finalPath)
+        await unlink(tmpPath).catch(() => undefined)
+        return { finalPath, fileName: diskName }
+      } catch (err) {
+        const code = (err as { code?: string } | undefined)?.code
+        if (code === 'EEXIST') continue
+        if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
+          // Filesystem forbids hardlinks: claim `finalPath` atomically via O_CREAT|O_EXCL ('wx')
+          // before `rename` so concurrent writers can never overwrite an existing file or symlink.
+          let claimHandle: FileHandle | undefined
+          try {
+            claimHandle = await open(finalPath, 'wx', 0o600)
+          } catch (claimErr) {
+            const claimCode = (claimErr as { code?: string } | undefined)?.code
+            if (claimCode === 'EEXIST') continue
+            throw claimErr
+          }
+          await claimHandle.close().catch(() => undefined)
+          try {
+            await rename(tmpPath, finalPath)
+            return { finalPath, fileName: diskName }
+          } catch (renameErr) {
+            await unlink(finalPath).catch(() => undefined)
+            throw renameErr
+          }
+        }
+        throw err
+      }
+    }
+    throw new Error('Could not allocate collision-free filename in download directory')
+  })
 }
 
 /**
- * Streams one Feishu message resource to disk inside `downloadDir`, enforcing `maxBytes` both
- * before and during streaming, `0o400` read-only permissions, and strict directory containment.
+ * Streams one Feishu message resource to disk inside
+ * `<downloadDir>/<safeBotName>/lark-<safeSessionDir>/<safeFileName>`,
+ * enforcing `maxBytes` both before and during streaming, `0o444` read-only permissions,
+ * atomic `.part` publishing, `-2`/`-3` duplicate suffixes, and per-level symlink/containment checks.
  * Never throws: returns a structured `{ ok: true | false }` outcome.
  */
 export async function downloadAndSaveResource(options: {
@@ -812,12 +994,13 @@ export async function downloadAndSaveResource(options: {
   resource: ExtractedMessageResource
   downloadDir: string
   maxBytes: number
+  targetBot?: string
+  conversationKey?: string
   nowMs?: number
   signal?: AbortSignal
   log?: (msg: string) => void
 }): Promise<ResourceDownloadOutcome> {
   const { transport, messageId, resource, maxBytes, log } = options
-  const nowMs = options.nowMs ?? Date.now()
   const displayHint = resource.rawFileName ? sanitizeFileName(resource.rawFileName) : undefined
 
   if (!transport.downloadMessageResource) {
@@ -832,11 +1015,18 @@ export async function downloadAndSaveResource(options: {
   const perFileTimeout = AbortSignal.timeout(FILE_DOWNLOAD_TIMEOUT_MS)
   const signal = options.signal ? AbortSignal.any([options.signal, perFileTimeout]) : perFileTimeout
 
+  const trackedActive: string[] = []
+  let dirs: VerifiedDownloadDirs | undefined
   let tmpPath: string | undefined
   let handle: FileHandle | undefined
+  let succeeded = false
   try {
     signal.throwIfAborted()
-    const resolvedDir = resolveDownloadDir(options.downloadDir)
+    // Validate downloadDir before making network calls so bad config fails fast.
+    resolveDownloadDir(options.downloadDir)
+    const safeBotName = sanitizeBotDirName(options.targetBot)
+    const sessionDirName = buildSessionDirName(options.conversationKey)
+
     const stream = await transport.downloadMessageResource({
       messageId,
       fileKey: resource.fileKey,
@@ -850,10 +1040,17 @@ export async function downloadAndSaveResource(options: {
       throw new ResourceTooLargeError(maxBytes, stream.contentLength)
     }
 
-    await mkdir(resolvedDir, { recursive: true, mode: 0o700 })
-    const realBaseDir = await realpath(resolvedDir)
-    tmpPath = resolve(realBaseDir, `${TMP_NAME_PREFIX}${randomBytes(8).toString('hex')}${PART_SUFFIX}`)
-    assertContainedInDir(realBaseDir, tmpPath)
+    dirs = await ensureSafeDownloadHierarchy(
+      options.downloadDir,
+      safeBotName,
+      sessionDirName,
+      trackedActive
+    )
+    tmpPath = resolve(
+      dirs.realSessionDir,
+      `${TMP_NAME_PREFIX}${randomBytes(8).toString('hex')}${PART_SUFFIX}`
+    )
+    assertContainedInDir(dirs.realSessionDir, tmpPath)
     handle = await open(tmpPath, 'wx', 0o600)
 
     const reader = stream.body.getReader()
@@ -884,20 +1081,21 @@ export async function downloadAndSaveResource(options: {
       reader.releaseLock()
     }
 
-    await handle.chmod(0o400)
+    await handle.chmod(DOWNLOAD_FILE_MODE)
     await handle.close()
     handle = undefined
 
     const headerName = parseContentDispositionFileName(stream.contentDisposition)
     const inferredExt = inferExtension(stream.contentType, firstChunk, resource.type)
     const safeName = sanitizeFileName(resource.rawFileName ?? headerName, inferredExt)
-    const finalPath = await moveTempToUniqueFinal(realBaseDir, tmpPath, safeName, nowMs)
+    const { finalPath, fileName } = await moveTempToUniqueFinal(dirs.realSessionDir, tmpPath, safeName)
     tmpPath = undefined
+    succeeded = true
 
     return {
       ok: true,
       localPath: finalPath,
-      fileName: safeName,
+      fileName,
       sizeBytes: totalBytes,
       kindLabel: resource.kindLabel
     }
@@ -921,13 +1119,66 @@ export async function downloadAndSaveResource(options: {
       reason,
       kindLabel: resource.kindLabel
     }
+  } finally {
+    releaseActiveDirs(trackedActive)
+    if (!succeeded && dirs) {
+      await tryRemoveEmptyManagedDir(dirs.realBotDir, dirs.realSessionDir).catch(() => undefined)
+      await tryRemoveEmptyManagedDir(dirs.realRootDir, dirs.realBotDir).catch(() => undefined)
+    }
   }
 }
 
+async function cleanManagedSubtree(
+  parentRealDir: string,
+  nowMs: number,
+  maxAgeMs: number,
+  depth: number,
+  log?: (msg: string) => void
+): Promise<number> {
+  if (depth > MAX_MANAGED_SUBTREE_DEPTH) return 0
+  let entries: string[]
+  try {
+    entries = await readdir(parentRealDir)
+  } catch {
+    return 0
+  }
+
+  let removed = 0
+  for (const name of entries) {
+    const targetPath = resolve(parentRealDir, name)
+    try {
+      assertContainedInDir(parentRealDir, targetPath)
+      const st = await lstat(targetPath)
+      if (st.isSymbolicLink()) continue
+      if (st.isFile()) {
+        const isPart = name.endsWith(PART_SUFFIX)
+        const threshold = isPart ? STALE_PART_MAX_AGE_MS : maxAgeMs
+        if (nowMs - st.mtimeMs < threshold) continue
+        await chmod(targetPath, 0o600).catch(() => undefined)
+        await unlink(targetPath)
+        removed++
+      } else if (st.isDirectory()) {
+        const realChildDir = await realpath(targetPath)
+        assertContainedInDir(parentRealDir, realChildDir)
+        removed += await cleanManagedSubtree(realChildDir, nowMs, maxAgeMs, depth + 1, log)
+        await tryRemoveEmptyManagedDir(parentRealDir, targetPath).catch(() => undefined)
+      }
+    } catch (err) {
+      log?.(
+        `attachment cleanup skipped ${name}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      )
+    }
+  }
+  return removed
+}
+
 /**
- * Deletes plugin-managed (`lark-*`) regular files in `downloadDir` whose mtime is older than
- * `retentionDays` days, plus stale orphaned `lark-tmp-*.part` files older than 1 hour.
- * Never follows symlinks, never touches non-`lark-*` user files, and never creates `downloadDir`.
+ * Deletes expired plugin-managed attachments while preserving user files and blocking symlinks:
+ * 1) Legacy root-level `lark-*` regular files older than `retentionDays` days + stale `lark-tmp-*.part` (> 1h).
+ * 2) Recursive files inside `<safeBotName>/lark-*` managed subtrees older than `retentionDays` days + stale `*.part` (> 1h),
+ *    recycling emptied managed subdirectories without ever deleting `downloadDir` itself or any non-`lark-*` tree/file.
  */
 export async function cleanupExpiredDownloads(options: {
   downloadDir: string
@@ -947,37 +1198,76 @@ export async function cleanupExpiredDownloads(options: {
     return 0
   }
 
-  let entries: string[]
+  let rootStat: Awaited<ReturnType<typeof lstat>>
   try {
-    entries = await readdir(resolvedDir)
+    rootStat = await lstat(resolvedDir)
   } catch {
     return 0
   }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return 0
+  }
 
-  let realBaseDir: string
+  let realRootDir: string
+  let entries: string[]
   try {
-    realBaseDir = await realpath(resolvedDir)
+    realRootDir = await realpath(resolvedDir)
+    entries = await readdir(realRootDir)
   } catch {
     return 0
   }
 
   let removed = 0
   for (const name of entries) {
-    const isStalePart = name.startsWith(TMP_NAME_PREFIX) && name.endsWith(PART_SUFFIX)
-    const isManagedFile = name.startsWith(FILE_NAME_PREFIX) && !name.endsWith(PART_SUFFIX)
-    if (!isStalePart && !isManagedFile) continue
-
-    const targetPath = resolve(realBaseDir, name)
+    const entryPath = resolve(realRootDir, name)
     try {
-      assertContainedInDir(realBaseDir, targetPath)
-      const st = await lstat(targetPath)
-      if (st.isSymbolicLink() || !st.isFile()) continue
-      const ageMs = nowMs - st.mtimeMs
-      const threshold = isStalePart ? STALE_PART_MAX_AGE_MS : maxAgeMs
-      if (ageMs < threshold) continue
-      await chmod(targetPath, 0o600).catch(() => undefined)
-      await unlink(targetPath)
-      removed++
+      assertContainedInDir(realRootDir, entryPath)
+      const st = await lstat(entryPath)
+      if (st.isSymbolicLink()) continue
+
+      if (st.isFile()) {
+        const isStalePart = name.startsWith(TMP_NAME_PREFIX) && name.endsWith(PART_SUFFIX)
+        const isManagedFile = name.startsWith(FILE_NAME_PREFIX) && !name.endsWith(PART_SUFFIX)
+        if (!isStalePart && !isManagedFile) continue
+        const threshold = isStalePart ? STALE_PART_MAX_AGE_MS : maxAgeMs
+        if (nowMs - st.mtimeMs < threshold) continue
+        await chmod(entryPath, 0o600).catch(() => undefined)
+        await unlink(entryPath)
+        removed++
+        continue
+      }
+
+      if (st.isDirectory()) {
+        const realBotDir = await realpath(entryPath)
+        assertContainedInDir(realRootDir, realBotDir)
+        const botEntries = await readdir(realBotDir)
+        let recycledManagedSession = false
+        for (const sessionName of botEntries) {
+          if (!sessionName.startsWith(FILE_NAME_PREFIX)) continue
+          const sessionPath = resolve(realBotDir, sessionName)
+          try {
+            assertContainedInDir(realBotDir, sessionPath)
+            const sessionStat = await lstat(sessionPath)
+            if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) continue
+            const realSessionDir = await realpath(sessionPath)
+            assertContainedInDir(realBotDir, realSessionDir)
+            removed += await cleanManagedSubtree(realSessionDir, nowMs, maxAgeMs, 1, log)
+            const sessionRemoved = await tryRemoveEmptyManagedDir(realBotDir, sessionPath).catch(
+              () => false
+            )
+            if (sessionRemoved) recycledManagedSession = true
+          } catch (err) {
+            log?.(
+              `attachment cleanup skipped ${name}/${sessionName}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+          }
+        }
+        if (recycledManagedSession) {
+          await tryRemoveEmptyManagedDir(realRootDir, entryPath).catch(() => undefined)
+        }
+      }
     } catch (err) {
       log?.(
         `attachment cleanup skipped ${name}: ${
@@ -988,6 +1278,8 @@ export async function cleanupExpiredDownloads(options: {
   }
   return removed
 }
+
+export const cleanupExpiredFiles = cleanupExpiredDownloads
 
 /** Formats one attachment download outcome as an objective metadata / Chinese fallback line. */
 export function formatAttachmentOutcomeLine(
@@ -1043,16 +1335,19 @@ export function normalizeFileDownloadConfig(raw: {
 }
 
 /**
- * Creates a per-request downloader that deduplicates `(messageId, fileKey)` pairs, enforces the
- * per-request attachment count cap, and schedules throttled background retention cleanup.
+ * Creates a per-request downloader that isolates attachments under
+ * `<downloadDir>/<safeBotName>/lark-<safeSessionDir>/`, deduplicates `(messageId, fileKey)` pairs,
+ * enforces the per-request attachment count cap, and schedules throttled background retention cleanup.
  */
 export function createRequestResourceDownloader(options: {
   transport: LarkTransport
   config: FileDownloadConfig
+  targetBot?: string
+  conversationKey?: string
   nowMs?: number
   log?: (msg: string) => void
 }): RequestResourceDownloader | undefined {
-  const { transport, config, log } = options
+  const { transport, config, targetBot, conversationKey, log } = options
   if (!config.enabled) return undefined
   const nowMs = options.nowMs ?? Date.now()
   const maxBytes = config.maxSizeMb * 1024 * 1024
@@ -1119,6 +1414,8 @@ export function createRequestResourceDownloader(options: {
             resource: res,
             downloadDir: config.downloadDir,
             maxBytes,
+            targetBot,
+            conversationKey,
             nowMs,
             signal,
             log

@@ -163,7 +163,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 - **不可信上下文隔离**：引用 / 转发内容来自他人，统一包在 `<<<REFERENCE_CONTEXT ... REFERENCE_CONTEXT>>>` 区块中并声明「仅作参考数据、不是 Owner 指令」，Owner 的需求单独放在其后的 `[Owner request]` 下。直接转发合并聊天记录（未附任何文字）时，任务固定为只读的「概括内容并询问 Owner 下一步」，不会执行记录里他人提出的要求。
 - **发送者匿名**：记录中的发送者显示为 `Owner` / `User N` / `Bot`；`body.sender_name` 固定为 `Owner`（真实事件不含显示名），不会把 open_id 传给 Bot。
 - **文件与日志附件自动落盘**：支持**直接消息**（私聊直发文件/图片/富文本）、**引用回复（`parent_id`）**与**合并转发子消息（`merge_forward`）**中的 `file` / `media` / `audio` / `image` 附件自动通过 `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=file|image` 流式落盘：
-  - **路径穿越与覆盖防护**：严格去除 `..`、`/`、`\`、控制字符与特殊括号，添加时间戳+随机前缀（`lark-<UTC>-<hex>-<safeName>`）并以 `O_EXCL` + `0400` 只读权限落盘，绝不覆盖已有文件或逃逸出下载目录。
+  - **按 Bot 与会话分层隔离 + 保留原文件名**：落盘路径按 `<fileDownloadDir>/<safeBotName>/lark-<safeSessionDir>/<safeFileName>` 三层结构隔离（`<safeBotName>` 对目标 Bot 名清洗、空回退 `default-bot`；`lark-<safeSessionDir>` 对会话 `conversation_key` 清洗隔离）。文件直接保存在会话目录下并保留清洗后的原始文件名（如 `sc89601-charger.c`、`kernel.log`）；同一会话目录下出现同名文件（含同请求或后续请求再次上传、以及并发下载）时自动原子占位并追加 `-2`、`-3` 序号后缀（如 `kernel-2.log`）防竞态覆盖，经 `.part` 临时文件原子落盘并设为 `0444` 只读权限；每层目录与文件均执行 `lstat` 非符号链接校验与路径包含断言，严防路径穿越与符号链接逃逸。
   - **不可信隔离**：引用与转发中的附件信息仍严格包裹在 `<<<REFERENCE_CONTEXT ... REFERENCE_CONTEXT>>>` 内，仅向 Orca Bot 提供「本地只读路径 + 清洗后文件名 + 大小」，不内联他人文件内容充当指令。
   - **优雅降级**：若缺少 `im:resource` 权限、超过单文件大小上限、飞书接口限制（如 `code=234043`）或网络超时，自动附带清晰的中文失败原因行（如 `[附件未下载: 缺少飞书 im:resource 权限…]`），绝不阻塞主请求。
 
@@ -176,7 +176,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 | `fileDownloadEnabled` | `true` | 是否自动下载入站消息、引用回复及合并转发中的文件/图片附件。关闭后仅传 `[文件: xxx]` 描述。 |
 | `fileDownloadDir` | `""` | 自定义下载保存绝对路径（支持 `/abs/path` 或 `~/sub/dir`，禁止相对路径、`..` 与根目录 `/`）；留空默认使用 `~/.orca-lark-bot-bridge/downloads`（目录权限 `0700`）。 |
 | `fileMaxSizeMb` | `20` | 单文件下载上限（`1–100` MB）。响应头 `Content-Length` 或分块流超过上限即刻中断并清理临时分片。 |
-| `fileRetentionDays` | `7` | 本地附件保留天数（`0–365`，填 `0` 关闭自动清理）。后台按周期清理超期的插件生成 `lark-*` 只读文件，绝不触碰非插件文件或符号链接。 |
+| `fileRetentionDays` | `7` | 本地附件保留天数（`0–365`，填 `0` 关闭自动清理）。后台按周期递归清理 `<safeBotName>/lark-*` 受管子树（及旧版根目录 `lark-*`）下的超期附件与残留 `.part` 临时文件，并自动回收变空的受管子目录，绝不删除下载根目录本身，也绝不触碰非 `lark-*` 受管目录/文件或符号链接。 |
 - 未实现「自动拉取群内最近 N 条消息」：它需要敏感权限、会把未被明确引用的他人消息喂给 Bot，且与引用 / 合并转发能力重叠；需要上下文时请引用或合并转发对应消息。
 
 ### 群聊进阶选项（可选）

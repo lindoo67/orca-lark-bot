@@ -598,6 +598,8 @@ export class BridgeEngine {
       const downloader = createRequestResourceDownloader({
         transport,
         config: dlConfig,
+        targetBot,
+        conversationKey: conv.conversationKey,
         nowMs: this.now(),
         log: this.log
       })

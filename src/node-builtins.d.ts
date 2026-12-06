@@ -73,6 +73,7 @@ declare module 'node:fs/promises' {
     isFile(): boolean
     isDirectory(): boolean
     isSymbolicLink(): boolean
+    readonly mode: number
     readonly size: number
     readonly mtimeMs: number
   }
@@ -98,6 +99,7 @@ declare module 'node:fs/promises' {
   export function link(existingPath: string, newPath: string): Promise<void>
   export function rename(oldPath: string, newPath: string): Promise<void>
   export function unlink(path: string): Promise<void>
+  export function rmdir(path: string): Promise<void>
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function readFile(path: string): Promise<NodeBufferLike>
