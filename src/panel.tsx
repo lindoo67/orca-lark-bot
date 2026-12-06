@@ -749,7 +749,7 @@ export default function LarkBotPanel() {
         </Stack>
       </Card>
 
-      <Card title="群聊触发与回复" description="仅对白名单群生效；私聊行为不受影响">
+      <Card title="群聊触发与回复" description="仅对白名单群生效（allowedChatIds 设 * 可放行全部群）；私聊行为不受影响">
         <Stack gap="sm">
           <Switch
             label="Owner 免 @机器人 直接 /<BotName> 触发"

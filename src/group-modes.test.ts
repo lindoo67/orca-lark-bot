@@ -1,7 +1,13 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
-import { evaluateIncomingMessage } from './guard'
+import {
+  buildAppScope,
+  evaluateIncomingMessage,
+  evaluateNotifyTarget,
+  isGroupChatAllowed,
+  parseAllowedChatIds
+} from './guard'
 import {
   BARE_FORWARD_TASK,
   OWNER_REQUEST_HEADER,
@@ -507,4 +513,110 @@ test('sync: owner-dm late results stay in the Owner DM and clear a pending timeo
   assert.equal(refused.ok, false)
   assert.equal(refused.code, 'forbidden')
   assert.deepEqual(worker.refusals, [])
+})
+
+test('allowedChatIds wildcard *: allows any non-empty group for Owner inbound and outbound notify while keeping non-Owner and empty-value guards', () => {
+  // Helper-level matrix: exact match, wildcard, mixed list, empty allowlist, empty chatId, and non-wildcard partial glob.
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('*'), 'oc_any_group'), true)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('oc_alpha, *'), 'oc_beta'), true)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('*\noc_alpha'), 'oc_gamma'), true)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('*'), ''), false)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('*'), '   '), false)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds(''), 'oc_any_group'), false)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('  , ; \n '), 'oc_any_group'), false)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('oc_only'), 'oc_only'), true)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('oc_only'), 'oc_other'), false)
+  assert.equal(isGroupChatAllowed(parseAllowedChatIds('oc_prefix*'), 'oc_prefix_1'), false)
+
+  const route = { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true }
+  const baseCtx = {
+    ownerState: { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm' },
+    allowedChatIds: parseAllowedChatIds('*'),
+    defaultRoute: route,
+    routes: [route],
+    botOpenId: 'ou_bot_demo',
+    allowGroupPrefixWithoutMention: true,
+    now: 1_000
+  }
+
+  // Owner inbound in any group dispatches (both @bot and opted-in bare /<BotName> prefix).
+  const ownerMention = evaluateIncomingMessage(
+    msg({ chatId: 'oc_unlisted_1', senderOpenId: 'ou_owner', text: '@_user_1 /Rotta 查一下日志', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(ownerMention.action, 'dispatch')
+  assert.equal(ownerMention.action === 'dispatch' && ownerMention.promptText, '查一下日志')
+
+  const ownerPrefixOnly = evaluateIncomingMessage(
+    msg({ chatId: 'oc_unlisted_2', senderOpenId: 'ou_owner', text: '/Rotta 跑一下构建' }),
+    baseCtx
+  )
+  assert.equal(ownerPrefixOnly.action, 'dispatch')
+
+  // Non-Owner inbound in wildcard groups stays blocked (reply_only on @bot command, silent ignore without @bot).
+  const strangerMention = evaluateIncomingMessage(
+    msg({ chatId: 'oc_unlisted_1', senderOpenId: 'ou_stranger', text: '@_user_1 /Rotta 执行命令', mentions: BOT_MENTION }),
+    baseCtx
+  )
+  assert.equal(strangerMention.action, 'reply_only')
+  assert.equal(strangerMention.action === 'reply_only' && strangerMention.reason, 'unauthorized_sender')
+
+  const strangerPrefix = evaluateIncomingMessage(
+    msg({ chatId: 'oc_unlisted_1', senderOpenId: 'ou_stranger', text: '/Rotta 执行命令' }),
+    baseCtx
+  )
+  assert.deepEqual(strangerPrefix, { action: 'ignore', reason: 'group_missing_mention_or_prefix' })
+
+  // Empty allowlist blocks all groups; empty chatId is never allowed even under '*'.
+  assert.deepEqual(
+    evaluateIncomingMessage(
+      msg({ chatId: 'oc_unlisted_1', senderOpenId: 'ou_owner', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }),
+      { ...baseCtx, allowedChatIds: parseAllowedChatIds('') }
+    ),
+    { action: 'ignore', reason: 'group_not_allowed' }
+  )
+  assert.deepEqual(
+    evaluateIncomingMessage(
+      msg({ chatId: '', senderOpenId: 'ou_owner', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }),
+      baseCtx
+    ),
+    { action: 'ignore', reason: 'group_not_allowed' }
+  )
+
+  // Outbound notify guard: '*' permits arbitrary group chats, keeps p2p DM strict to Owner DM, and requires paired Owner.
+  const appScope = buildAppScope('https://open.feishu.cn', 'cli_team_app')
+  assert.deepEqual(
+    evaluateNotifyTarget(
+      { chatId: 'oc_unlisted_99', chatType: 'group', tenantAppScope: appScope },
+      { ownerState: baseCtx.ownerState, allowedChatIds: ['*'], appScope }
+    ),
+    { allowed: true }
+  )
+  assert.equal(
+    evaluateNotifyTarget(
+      { chatId: 'oc_other_dm', chatType: 'p2p', tenantAppScope: appScope },
+      { ownerState: baseCtx.ownerState, allowedChatIds: ['*'], appScope }
+    ).allowed,
+    false,
+    'wildcard allowedChatIds must never widen p2p DM checks'
+  )
+  assert.equal(
+    evaluateNotifyTarget(
+      { chatId: 'oc_unlisted_99', chatType: 'group', tenantAppScope: appScope },
+      { ownerState: {}, allowedChatIds: ['*'], appScope }
+    ).allowed,
+    false,
+    'unpaired bridge must still reject group notify even when allowedChatIds is *'
+  )
+  assert.deepEqual(
+    evaluateNotifyTarget(
+      { chatId: 'oc_unlisted_99', chatType: 'group', tenantAppScope: appScope },
+      { ownerState: baseCtx.ownerState, allowedChatIds: [], appScope }
+    ),
+    {
+      allowed: false,
+      reason: 'group_not_allowed',
+      message: 'This group conversation is no longer in the allowedChatIds allowlist.'
+    }
+  )
 })

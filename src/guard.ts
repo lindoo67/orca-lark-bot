@@ -23,6 +23,8 @@ export function generatePairingCode(now: number): PendingPairingCode {
   }
 }
 
+export const WILDCARD_CHAT_ID = '*'
+
 export function parseAllowedChatIds(raw: string): string[] {
   return Array.from(
     new Set(
@@ -32,6 +34,16 @@ export function parseAllowedChatIds(raw: string): string[] {
         .filter((s) => s.length > 0)
     )
   )
+}
+
+/**
+ * True when `chatId` is a non-empty Feishu group chat ID permitted by `allowedChatIds`
+ * (either an exact `chat_id` match or the `*` wildcard token). Empty strings never match.
+ */
+export function isGroupChatAllowed(allowedChatIds: readonly string[], chatId: string): boolean {
+  const clean = chatId.trim()
+  if (!clean) return false
+  return allowedChatIds.includes(WILDCARD_CHAT_ID) || allowedChatIds.includes(clean)
 }
 
 /** Strips leading Feishu @mention placeholders (`@_user_1` or `@Name`) from text. */
@@ -127,7 +139,8 @@ export type NotifyTargetDecision =
 /**
  * Re-checks, at send time, that a persisted conversation may still receive Bot-initiated messages
  * (`lark_bridge_notify` and late complete/fail): only the paired Owner's DM, or a group that is still
- * in `allowedChatIds`, under the currently configured Feishu app. Messages never echo `chat_id`.
+ * permitted by `allowedChatIds` (exact `chat_id` or `*`), under the currently configured Feishu app.
+ * Messages never echo `chat_id`.
  */
 export function evaluateNotifyTarget(
   target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
@@ -157,7 +170,7 @@ export function evaluateNotifyTarget(
     }
     return { allowed: true }
   }
-  if (!ctx.allowedChatIds.includes(target.chatId)) {
+  if (!isGroupChatAllowed(ctx.allowedChatIds, target.chatId)) {
     return {
       allowed: false,
       reason: 'group_not_allowed',
@@ -386,8 +399,8 @@ export function evaluateIncomingMessage(
     }
   }
 
-  // Group chat: opt-in allowlist + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
-  if (!ctx.allowedChatIds.includes(msg.chatId)) {
+  // Group chat: opt-in allowlist (exact `chat_id` or `*`) + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
+  if (!isGroupChatAllowed(ctx.allowedChatIds, msg.chatId)) {
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 

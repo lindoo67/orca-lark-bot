@@ -101,11 +101,11 @@
       {
         "key": "allowedChatIds",
         "title": "Allowed Group Chat IDs",
-        "description": "Comma or newline separated opt-in Feishu group chat_ids where @bot /<BotName> is enabled.",
+        "description": "Comma or newline separated opt-in Feishu group chat_ids where @bot /<BotName> is enabled, or * to allow all groups (Owner-only check still applies).",
         "type": "string",
         "default": "",
         "multiline": true,
-        "placeholder": "oc_xxxx, oc_yyyy"
+        "placeholder": "oc_xxxx, oc_yyyy (or *)"
       },
       {
         "key": "allowGroupPrefixWithoutMention",

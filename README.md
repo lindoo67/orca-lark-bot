@@ -123,7 +123,7 @@ orca automations create \
 
 - `conversation_key` 取自 webhook 负载，是不透明的稳定摘要（同一私聊/话题对同一 Bot 保持不变），不包含 `chat_id`、`app_id` 或任何飞书密钥；插件把 `conversation_key → 飞书会话` 的映射持久化在 `storage:own`，因此请求关闭、超时或插件重启后都能继续推送。
 - 投递位置：私聊作为新消息发送；群聊及话题内的会话在原话题/原消息下回复（原消息被撤回时退化为发到该会话）。`lark_bridge_notify` 的群聊推送**始终回到原群话题**，不受 `groupReplyMode` 影响；`groupReplyMode = owner-dm` 只影响请求进度/结果卡片与超时后的迟到结果——owner-dm 请求的迟到结果仍私发到 Owner 私聊（附「回到来源群聊」跳转）。
-- 安全边界：每次发送前重新校验——只允许已认主 Owner 的私聊，以及**当前仍在** `allowedChatIds` 中的白名单群；未知或已失效的 `conversation_key`、群被移出白名单、Owner 被核销/换绑、或切换了飞书应用后都会明确报错拒绝（`not_found` / `forbidden`），错误信息与日志不回显 `chat_id`。
+- 安全边界：每次发送前重新校验——只允许已认主 Owner 的私聊，以及**当前仍在** `allowedChatIds` 白名单中的群（含 `*` 通配符）；未知或已失效的 `conversation_key`、群被移出白名单、Owner 被核销/换绑、或切换了飞书应用后都会明确报错拒绝（`not_found` / `forbidden`），错误信息与日志不回显 `chat_id`。
 - 每次推送都会记入右侧面板「最近飞书请求」流，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
 
 典型的异步用法：
@@ -143,7 +143,7 @@ orca automations create \
    - **其他情况**（手动创建，或者没拿到创建者账号、核对不一致）：点击「**生成配对码**」，在飞书私聊该机器人发送 `/pair <6位配对码>` 完成 Owner 认主；
 5. 开始使用：
    - **私聊（DM）**：直接发消息默认直通 `Target Orca Bot`；若在插件设置 `botRoutes` 中配置了额外路由，可用 `/<BotName> <需求>`（例如 `/Coder 帮我跑单测`）精准路由到对应 Bot；
-   - **白名单群**：在插件设置 `allowedChatIds` 加入群 `chat_id` 后，群内发送 `@机器人 /<BotName> <需求>`（例如 `@机器人 /MyBot 帮我看下当前分支改动`，大小写不敏感）即可触发。
+   - **白名单群**：在插件设置 `allowedChatIds` 填入群 `chat_id`（多个以逗号或换行分隔，或填 `*` 放行机器人所在的全部群聊；仍仅限已配对 Owner 触发）后，群内发送 `@机器人 /<BotName> <需求>`（例如 `@机器人 /MyBot 帮我看下当前分支改动`，大小写不敏感）即可触发。
 
 ### 多 Bot 路由配置（可选）
 
@@ -185,6 +185,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 
 | 设置 | 默认 | 说明 |
 | :--- | :--- | :--- |
+| `allowedChatIds` | `""` | 允许触发机器人的群 `chat_id` 白名单（逗号或换行分隔，留空不放行任何群）；设为 `*`（或列表中包含 `*`）时放行任意群聊（入站触发与 `lark_bridge_notify` 主动推送均生效，非 Owner 消息仍拦截）。 |
 | `allowGroupPrefixWithoutMention` | `false` | 开启后，白名单群内**仅已配对 Owner** 可直接发送 `/<BotName> <需求>`（如 `/Rotta 看下构建`、`/ayuta 修一下 flaky test`）触发，无需 `@机器人`。需 `im:message.group_msg` 权限；其他成员未 @ 的消息静默忽略。 |
 | `groupReplyMode` | `in-place` | `owner-dm`：群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）。私聊请求不受影响。 |
 

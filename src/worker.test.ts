@@ -1021,3 +1021,135 @@ test('defaults requestTimeoutSec to 600s and validates/persists bridge.updateSet
 
   await worker.deactivate()
 })
+
+test('allowedChatIds="*" end-to-end: permits Owner inbound and lark_bridge_notify in any group, blocks non-Owner, and rejects when cleared to empty', async () => {
+  const fakeNow = 1_795_668_000_000
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const { dispatcher, dispatched } = makeMockDispatcher()
+
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    now: () => fakeNow
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'MyBot',
+      webhookUrl: 'https://orca.local/webhook/mock',
+      allowedChatIds: '*',
+      requestTimeoutSec: 600,
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      'bridge:owner:v1': {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: fakeNow - 10_000
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()
+  assert.ok(ctrl)
+  assert.deepEqual((await worker.request('bridge.getSnapshot')).allowedChatIds, ['*'])
+
+  const mention = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }]
+
+  // 1. Paired Owner can trigger in arbitrary groups without listing each oc_xxx.
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_wild_owner_a',
+      chatId: 'oc_random_group_a',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot 检查服务 A',
+      mentions: mention
+    })
+  )
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_wild_owner_b',
+      chatId: 'oc_random_group_b',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot 检查服务 B',
+      mentions: mention
+    })
+  )
+  assert.equal(dispatched.length, 2)
+  assert.equal(dispatched[0].payload.text, '检查服务 A')
+  assert.equal(dispatched[1].payload.text, '检查服务 B')
+  const convKeyA = dispatched[0].payload.conversation_key
+  const convKeyB = dispatched[1].payload.conversation_key
+
+  // 2. Non-Owner is still blocked in wildcard groups (never wakes Bot).
+  const textRepliesBefore = transport.textReplies.length
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_wild_stranger_cmd',
+      chatId: 'oc_random_group_a',
+      chatType: 'group',
+      senderOpenId: 'ou_stranger_9',
+      text: '@MyBot /MyBot 越权执行',
+      mentions: mention
+    })
+  )
+  assert.equal(dispatched.length, 2, 'non-Owner must never wake Bot even when allowedChatIds is *')
+  assert.equal(transport.textReplies.length, textRepliesBefore + 1)
+  assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
+
+  // Non-Owner chatter without @bot is silently ignored.
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_wild_stranger_noise',
+      chatId: 'oc_random_group_a',
+      chatType: 'group',
+      senderOpenId: 'ou_stranger_9',
+      text: '普通群聊消息'
+    })
+  )
+  assert.equal(dispatched.length, 2)
+  assert.equal(transport.textReplies.length, textRepliesBefore + 1)
+
+  // 3. Proactive outbound lark_bridge_notify succeeds for wildcard group conversations.
+  const repliesBeforeNotify = transport.cardReplies.length
+  const notifyA = await ctrl.engine.handleBotNotify({ conversationKey: convKeyA, text: '服务 A 巡检正常' })
+  const notifyB = await ctrl.engine.handleBotNotify({ conversationKey: convKeyB, text: '服务 B 巡检正常' })
+  assert.equal(notifyA.ok, true)
+  assert.equal(notifyB.ok, true)
+  assert.equal(transport.cardReplies.length, repliesBeforeNotify + 2)
+  assert.equal(transport.cardReplies.at(-2)?.targetMessageId, 'om_wild_owner_a')
+  assert.equal(transport.cardReplies.at(-1)?.targetMessageId, 'om_wild_owner_b')
+
+  // 4. Clearing allowedChatIds to empty string disables both inbound group triggers and outbound group notify.
+  await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_wild_after_clear',
+      chatId: 'oc_random_group_c',
+      chatType: 'group',
+      senderOpenId: 'ou_owner_1',
+      text: '@MyBot /MyBot 不应触发',
+      mentions: mention
+    })
+  )
+  assert.equal(dispatched.length, 2, 'empty allowedChatIds must not allow any group')
+
+  const refusedNotify = await ctrl.engine.handleBotNotify({ conversationKey: convKeyA, text: '不应送达' })
+  assert.equal(refusedNotify.ok, false)
+  assert.equal(refusedNotify.code, 'forbidden')
+
+  // 5. Mixed allowlist containing '*' ('oc_specific, *') also permits wildcard group notify again.
+  await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_specific, *' })
+  const resumedNotify = await ctrl.engine.handleBotNotify({ conversationKey: convKeyA, text: '恢复推送' })
+  assert.equal(resumedNotify.ok, true)
+  assert.deepEqual(worker.refusals, [])
+
+  await worker.deactivate()
+})
