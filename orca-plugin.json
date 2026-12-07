@@ -76,7 +76,7 @@
       {
         "key": "targetBot",
         "title": "Target Orca Bot",
-        "description": "Local Orca Bot name that receives Feishu requests (for example: MyBot).",
+        "description": "Local Orca Bot name that receives Feishu requests (internal spaces supported, for example: MyBot or 大元帅 Boss).",
         "type": "string",
         "default": "MyBot",
         "placeholder": "MyBot"
@@ -115,11 +115,11 @@
       {
         "key": "botRoutes",
         "title": "Additional Bot Routes",
-        "description": "Optional /<BotName> routes for multi-bot dispatch. In Orca CLI mode, list Bot names directly (one per line, comma-separated, or JSON [\"Coder\",\"Reviewer\"]); in Webhook mode, use BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
+        "description": "Optional /<AliasOrBotName> routes for multi-bot dispatch (Bot names with internal spaces are supported). In Orca CLI mode, configure Alias=Real Bot Name (e.g. Volt=充电专家 Volt or JSON {\"Volt\":\"充电专家 Volt\"}) or list real Bot names directly (one per line, comma-separated, or JSON [\"充电专家 Volt\",\"音频专家 Flex\"]); both /Alias and /Real Bot Name trigger the target Bot. In Webhook mode, use BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
         "type": "string",
         "default": "",
         "multiline": true,
-        "placeholder": "Coder\nReviewer"
+        "placeholder": "Volt=充电专家 Volt\nFlex=音频专家 Flex\nBoss=大元帅 Boss"
       },
       {
         "key": "allowedChatIds",

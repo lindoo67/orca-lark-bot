@@ -16,9 +16,10 @@ import {
   type CliCommandRequest,
   type CliCommandResult
 } from './bot/cli-dispatcher'
+import { extractBotRouteCommand } from './guard'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
-import { resolveBotRoutes } from './routes'
+import { findBotRouteByName, resolveBotRoutes, summarizeBotRoutes, VALID_BOT_NAME_RE } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -952,4 +953,447 @@ test('resolveOrcaCliCommand avoids /usr/bin/orca screen reader via priority chai
   assert.match(failedSrReq?.errorMessage ?? '', /Orca CLI Path/)
 
   await worker.deactivate()
+})
+
+test('VALID_BOT_NAME_RE, spaced Bot names, orca-cli alias mappings, longest-prefix boundary matching, and webhook non-regression', () => {
+  // 1. VALID_BOT_NAME_RE: allows internal ASCII spaces, forbids leading/trailing whitespace, /, :, ：, control chars, and newlines.
+  for (const valid of [
+    'Volt',
+    'MyBot',
+    '充电专家 Volt',
+    '大元帅 Boss',
+    '音频专家 Flex',
+    '稳定性专家 Lux',
+    '超级充电专家 Volt Pro',
+    'Coder-1_v2.0'
+  ]) {
+    assert.equal(VALID_BOT_NAME_RE.test(valid), true, `expected valid bot name: ${JSON.stringify(valid)}`)
+  }
+  for (const invalid of [
+    '',
+    ' ',
+    '   ',
+    ' Volt',
+    'Volt ',
+    ' 充电专家 Volt',
+    '充电专家 Volt ',
+    '\tVolt',
+    '充电专家\tVolt',
+    '充电专家\nVolt',
+    '充电专家\r\nVolt',
+    '充电专家\u0000Volt',
+    '充电专家\u001bVolt',
+    '充电专家\u007fVolt',
+    'Volt/2',
+    '/Volt',
+    'bot:Volt',
+    '充电专家：Volt'
+  ]) {
+    assert.equal(VALID_BOT_NAME_RE.test(invalid), false, `expected invalid bot name: ${JSON.stringify(invalid)}`)
+  }
+
+  // 2. resolveBotRoutes in orca-cli mode: line-based `Alias=Real Bot Name`, JSON object, JSON array, and direct spaced names.
+  const aliasLines = resolveBotRoutes({
+    targetBot: '大元帅 Boss',
+    webhookUrl: '',
+    botRoutes: [
+      '# 团队专家短别名路由',
+      'Volt=充电专家 Volt',
+      'Flex=音频专家 Flex',
+      'Lux=稳定性专家 Lux',
+      'Boss=大元帅 Boss',
+      'Volt Pro=超级充电专家 Volt Pro',
+      'Bad/Slash=充电专家 Volt',
+      'BadTarget=foo:bar'
+    ].join('\n'),
+    dispatchMode: 'orca-cli'
+  })
+  assert.equal(aliasLines.defaultRoute.name, '大元帅 Boss')
+  assert.equal(aliasLines.defaultRoute.targetBot, '大元帅 Boss')
+  assert.deepEqual(
+    aliasLines.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['大元帅 Boss', '大元帅 Boss'],
+      ['Volt', '充电专家 Volt'],
+      ['Flex', '音频专家 Flex'],
+      ['Lux', '稳定性专家 Lux'],
+      ['Boss', '大元帅 Boss'],
+      ['Volt Pro', '超级充电专家 Volt Pro']
+    ]
+  )
+  assert.equal(findBotRouteByName(aliasLines.routes, 'volt')?.targetBot, '充电专家 Volt')
+  assert.equal(findBotRouteByName(aliasLines.routes, '充电专家 volt')?.targetBot, '充电专家 Volt')
+
+  const summaries = summarizeBotRoutes(aliasLines.routes)
+  assert.equal(summaries[0].targetBot, undefined, 'non-alias route omits redundant targetBot')
+  assert.equal(summaries[1].name, 'Volt')
+  assert.equal(summaries[1].targetBot, '充电专家 Volt')
+
+  const aliasJsonObj = resolveBotRoutes({
+    targetBot: 'MyBot',
+    webhookUrl: '',
+    botRoutes: JSON.stringify({
+      Volt: '充电专家 Volt',
+      Boss: '大元帅 Boss'
+    }),
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    aliasJsonObj.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['MyBot', 'MyBot'],
+      ['Volt', '充电专家 Volt'],
+      ['Boss', '大元帅 Boss']
+    ]
+  )
+
+  const directSpaced = resolveBotRoutes({
+    targetBot: 'MyBot',
+    webhookUrl: '',
+    botRoutes: '充电专家 Volt\n音频专家 Flex, 稳定性专家 Lux',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    directSpaced.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['MyBot', 'MyBot'],
+      ['充电专家 Volt', '充电专家 Volt'],
+      ['音频专家 Flex', '音频专家 Flex'],
+      ['稳定性专家 Lux', '稳定性专家 Lux']
+    ]
+  )
+
+  const jsonArraySpaced = resolveBotRoutes({
+    targetBot: 'MyBot',
+    webhookUrl: '',
+    botRoutes: '["充电专家 Volt", "Boss=大元帅 Boss"]',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    jsonArraySpaced.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['MyBot', 'MyBot'],
+      ['充电专家 Volt', '充电专家 Volt'],
+      ['Boss', '大元帅 Boss']
+    ]
+  )
+
+  // 3. extractBotRouteCommand: case-insensitive longest-prefix matching across both alias and real Bot name,
+  //    requiring whitespace, colon, or end-of-message boundary.
+  const mAlias = extractBotRouteCommand('/Volt hello', aliasLines.routes)
+  assert.equal(mAlias.matched, true)
+  if (mAlias.matched) {
+    assert.equal(mAlias.targetBot, '充电专家 Volt')
+    assert.equal(mAlias.matchedTrigger, 'Volt')
+    assert.equal(mAlias.prompt, 'hello')
+  }
+
+  const mRealFromAlias = extractBotRouteCommand('/充电专家 Volt hello', aliasLines.routes)
+  assert.equal(mRealFromAlias.matched, true)
+  if (mRealFromAlias.matched) {
+    assert.equal(mRealFromAlias.targetBot, '充电专家 Volt')
+    assert.equal(mRealFromAlias.matchedTrigger, '充电专家 Volt')
+    assert.equal(mRealFromAlias.prompt, 'hello')
+  }
+
+  const mRealDirect = extractBotRouteCommand('/充电专家 volt hello', directSpaced.routes)
+  assert.equal(mRealDirect.matched, true)
+  if (mRealDirect.matched) {
+    assert.equal(mRealDirect.targetBot, '充电专家 Volt')
+    assert.equal(mRealDirect.prompt, 'hello')
+  }
+
+  // Longest-prefix disambiguation: `/Volt Pro hello` matches `Volt Pro` (not `Volt` + `Pro hello`).
+  const mLongestAlias = extractBotRouteCommand('/volt pro hello', aliasLines.routes)
+  assert.equal(mLongestAlias.matched, true)
+  if (mLongestAlias.matched) {
+    assert.equal(mLongestAlias.targetBot, '超级充电专家 Volt Pro')
+    assert.equal(mLongestAlias.prompt, 'hello')
+  }
+  const mLongestReal = extractBotRouteCommand('/超级充电专家 Volt Pro: 检查纹波', aliasLines.routes)
+  assert.equal(mLongestReal.matched, true)
+  if (mLongestReal.matched) {
+    assert.equal(mLongestReal.targetBot, '超级充电专家 Volt Pro')
+    assert.equal(mLongestReal.prompt, '检查纹波')
+  }
+
+  // End-of-message match (empty prompt) works for both alias and spaced real Bot name.
+  const mEmpty = extractBotRouteCommand('/充电专家 Volt', aliasLines.routes)
+  assert.equal(mEmpty.matched, true)
+  if (mEmpty.matched) {
+    assert.equal(mEmpty.targetBot, '充电专家 Volt')
+    assert.equal(mEmpty.prompt, '')
+  }
+
+  // Boundary anti-false-match: `/Volt2`, `/Volts`, `/Volt_1`, `/充电专家 Volt2`, `/Volt/sub` must NOT match `/Volt`.
+  for (const nonMatch of [
+    '/Volt2 hello',
+    '/Volts hello',
+    '/Volt_1 hello',
+    '/Volt-1 hello',
+    '/Volt/sub hello',
+    '/充电专家 Volt2 hello',
+    '/充电专家 Volts'
+  ]) {
+    const res = extractBotRouteCommand(nonMatch, aliasLines.routes)
+    assert.equal(res.matched, false, `must not false-match: ${nonMatch}`)
+  }
+
+  // 4. Webhook mode non-regression: keeps `BotName=WebhookURL` (including spaced Bot names and URL query `=`),
+  //    while ignoring URL-less orca-cli aliases so `webhookConfigured` is never spoofed.
+  const webhookRoutes = resolveBotRoutes({
+    targetBot: '大元帅 Boss',
+    webhookUrl: 'https://hooks.orca.test/boss?token=a=b',
+    botRoutes: [
+      'Volt=充电专家 Volt',
+      'Flex',
+      'Coder=https://hooks.orca.test/coder?sig=1=2',
+      '充电专家 Volt=https://hooks.orca.test/volt',
+      'Lux=稳定性专家 Lux=https://hooks.orca.test/lux'
+    ].join('\n'),
+    dispatchMode: 'webhook'
+  })
+  assert.deepEqual(
+    webhookRoutes.routes.map((r) => [r.name, r.targetBot, r.webhookUrl]),
+    [
+      ['大元帅 Boss', '大元帅 Boss', 'https://hooks.orca.test/boss?token=a=b'],
+      ['Coder', 'Coder', 'https://hooks.orca.test/coder?sig=1=2'],
+      ['充电专家 Volt', '充电专家 Volt', 'https://hooks.orca.test/volt'],
+      ['Lux', '稳定性专家 Lux', 'https://hooks.orca.test/lux']
+    ]
+  )
+})
+
+test('end-to-end spaced Bot names & alias routes across DM, group @bot, real spawn argv, store session reuse, and webhook mode', async () => {
+  // 1. Real subprocess `spawn` check: `--to bot:充电专家 Volt` and `bot chats --bot 充电专家 Volt` arrive as intact single argv items.
+  const mockSpacedCli = join(tmpdir(), `mock-orca-spaced-${process.pid}-${Date.now()}.mjs`)
+  await writeFile(
+    mockSpacedCli,
+    [
+      `const args = process.argv.slice(2)`,
+      `if (args[0] === 'bot' && args[1] === 'chats') {`,
+      `  const botArg = args[args.indexOf('--bot') + 1]`,
+      `  if (botArg !== '充电专家 Volt') {`,
+      `    process.stdout.write(JSON.stringify({ ok: false, error: { code: 'bad_bot_arg', message: 'got: ' + String(botArg) } }))`,
+      `    process.exit(1)`,
+      `  }`,
+      `  process.stdout.write(JSON.stringify({`,
+      `    ok: true,`,
+      `    result: { chats: [{ id: 'spaced_fallback_chat_1', home: false, closed: false, lastActivityAt: 100, lastAsked: 'req_spaced_spawn_1' }] }`,
+      `  }))`,
+      `  process.exit(0)`,
+      `}`,
+      `const toArg = args[args.indexOf('--to') + 1]`,
+      `if (toArg !== 'bot:充电专家 Volt') {`,
+      `  process.stdout.write(JSON.stringify({ ok: false, error: { code: 'bad_to_arg', message: 'got: ' + String(toArg) } }))`,
+      `  process.exit(1)`,
+      `}`,
+      `process.stdout.write(JSON.stringify({ ok: true, result: { messageId: 'msg_spaced_1', next: 'ok' } }))`
+    ].join('\n'),
+    { encoding: 'utf8' }
+  )
+
+  const mem = new Map<string, unknown>()
+  const standaloneStore = new BridgeStore({
+    get: async (k) => (mem.get(k) as never) ?? null,
+    set: async (k, v) => void mem.set(k, v),
+    delete: async (k) => void mem.delete(k)
+  })
+  try {
+    const { defaultRunCliCommand } = await import('./bot/cli-dispatcher')
+    const spawnDispatcher = new OrcaCliDispatcher({
+      store: standaloneStore,
+      runCommand: (req) =>
+        defaultRunCliCommand({
+          ...req,
+          command: 'node',
+          args: [mockSpacedCli, ...req.args]
+        })
+    })
+    const spawnRes = await spawnDispatcher.dispatch({
+      request_id: 'req_spaced_spawn_1',
+      conversation_key: 'conv_spaced_spawn',
+      chat_type: 'p2p',
+      message_id: 'om_spaced_spawn',
+      sender_name: 'Owner',
+      target_bot: '充电专家 Volt',
+      text: 'hello',
+      received_at: new Date(NOW).toISOString()
+    })
+    assert.equal(spawnRes.accepted, true)
+    assert.equal(spawnRes.chatId, 'spaced_fallback_chat_1')
+    assert.equal(standaloneStore.getChatSession('conv_spaced_spawn')?.botName, '充电专家 Volt')
+  } finally {
+    await unlink(mockSpacedCli).catch(() => undefined)
+  }
+
+  // 2. Full worker pipeline: DM & Group @bot with `Volt=充电专家 Volt`, `/充电专家 Volt hello`,
+  //    cross-trigger session reuse, `/Volt2` boundary guard, and live switch to webhook mode.
+  let fakeNow = NOW
+  let seq = 0
+  const cliCalls: Array<{ to: string; chat: string; stdin: string }> = []
+  const webhookHits: Array<{ url: string; targetBot: string; text: string }> = []
+  const originalFetch = globalThis.fetch
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.startsWith('https://hooks.orca.test/')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { target_bot: string; text: string }
+      webhookHits.push({ url, targetBot: body.target_bot, text: body.text })
+      return new Response('ok', { status: 200 })
+    }
+    return originalFetch(input as never, init)
+  }) as typeof fetch
+
+  try {
+    setWorkerTestOverrides({
+      createTransport: async () => transport,
+      startCallbackServer: false,
+      now: () => fakeNow,
+      runCliCommand: async (req) => {
+        const to = req.args[req.args.indexOf('--to') + 1]
+        const chat = req.args[req.args.indexOf('--chat') + 1]
+        cliCalls.push({ to, chat, stdin: req.stdin ?? '' })
+        const assigned = chat === 'new' ? `orca_chat_${++seq}` : chat
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: makeOrcaSendFullJson({ chatId: assigned, messageId: `msg_${seq}`, body: req.stdin }),
+          stderr: ''
+        }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        appId: 'cli_team_app',
+        domain: 'https://open.feishu.cn',
+        targetBot: '大元帅 Boss',
+        dispatchMode: 'orca-cli',
+        webhookUrl: '',
+        botRoutes: 'Volt=充电专家 Volt\nFlex=音频专家 Flex\nLux=稳定性专家 Lux\nBoss=大元帅 Boss',
+        allowedChatIds: 'oc_team_group',
+        autoConnect: true
+      },
+      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+      storage: {
+        [STORAGE_KEYS.owner]: {
+          ownerOpenId: 'ou_owner_1',
+          ownerDmChatId: 'oc_dm_owner',
+          pairedAt: fakeNow - 1000
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    const ctrl = getActiveBridgeController()!
+
+    // (a) DM alias `/Volt hello` -> dispatches to `bot:充电专家 Volt` with prompt `hello`.
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_dm_volt_1', text: '/Volt hello' }))
+    assert.equal(cliCalls.length, 1)
+    assert.equal(cliCalls[0].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[0].chat, 'new')
+    assert.match(cliCalls[0].stdin, /- target_bot: 充电专家 Volt\n/)
+    assert.match(cliCalls[0].stdin, /\[User Message\]\nhello$/)
+    const voltDmConvKey = ctrl.store.listRequests()[0].conversationKey
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'orca_chat_1')
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.botName, '充电专家 Volt')
+
+    // (b) DM spaced real Bot name `/充电专家 Volt 继续排查` -> hits `充电专家 Volt` AND reuses `orca_chat_1`!
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_dm_volt_2', text: '/充电专家 Volt 继续排查' }))
+    assert.equal(cliCalls.length, 2)
+    assert.equal(cliCalls[1].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[1].chat, 'orca_chat_1')
+    assert.match(cliCalls[1].stdin, /\[User Message\]\n继续排查$/)
+
+    // (c) DM `/Volt2 hello` does NOT false-match `Volt` -> falls back to default `大元帅 Boss` with raw text `/Volt2 hello`.
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_dm_volt2', text: '/Volt2 hello' }))
+    assert.equal(cliCalls.length, 3)
+    assert.equal(cliCalls[2].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[2].chat, 'new')
+    assert.match(cliCalls[2].stdin, /\[User Message\]\n\/Volt2 hello$/)
+
+    // (d) Group `@bot /Volt hello` and in-thread `@bot /充电专家 Volt follow-up` reuse the same group topic Orca Chat;
+    //     `@bot /Volt2` in group is silently ignored!
+    const botMention = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'BridgeBot' }]
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_volt2_ignore',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 /Volt2 误匹配测试',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 3, '/Volt2 in group must be ignored without waking any Bot')
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_volt_root',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 /Volt 群聊快充日志分析',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 4)
+    assert.equal(cliCalls[3].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[3].chat, 'new')
+    assert.match(cliCalls[3].stdin, /\[User Message\]\n群聊快充日志分析$/)
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_volt_reply',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_volt_root',
+        parentId: 'om_grp_volt_root',
+        threadId: 'omt_reply_om_grp_volt_root',
+        text: '@_user_1 /充电专家 volt 再看下温度保护阈值',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 5)
+    assert.equal(cliCalls[4].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[4].chat, 'orca_chat_3')
+    assert.match(cliCalls[4].stdin, /\[Owner request\]\n再看下温度保护阈值$/)
+
+    // Proactive notify for spaced Bot conversation binding passes `evaluateNotifyTarget` cleanly.
+    const notifyRes = await ctrl.engine.handleBotNotify({
+      conversationKey: voltDmConvKey,
+      text: '充电专家异步分析完成'
+    })
+    assert.equal(notifyRes.ok, true)
+
+    // (e) Live switch to `webhook` mode with spaced Bot route -> zero regression on HTTP webhook dispatch!
+    await worker.request('bridge.updateSettings', {
+      dispatchMode: 'webhook',
+      webhookUrl: 'https://hooks.orca.test/boss',
+      botRoutes: 'Coder=https://hooks.orca.test/coder\n充电专家 Volt=https://hooks.orca.test/volt'
+    })
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_wh_coder', text: '/Coder check pr' }))
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_wh_spaced_grp',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 /充电专家 Volt webhook 模式群聊直达',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 5)
+    assert.deepEqual(webhookHits, [
+      { url: 'https://hooks.orca.test/coder', targetBot: 'Coder', text: 'check pr' },
+      { url: 'https://hooks.orca.test/volt', targetBot: '充电专家 Volt', text: 'webhook 模式群聊直达' }
+    ])
+
+    await worker.deactivate()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

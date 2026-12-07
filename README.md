@@ -8,7 +8,7 @@
 
 - **一飞书话题一 Orca 会话复用（默认 `orca-cli` 模式，兼容 `webhook` 模式）**：默认通过本机 `orca orchestration send` 将飞书话题/私聊直接投递到目标 Orca Bot（**免配置 Webhook 自动化与 URL**）：首次消息自动 `--chat new` 新建专属会话并持久化 `conversationKey -> chatId`，同话题后续追问自动携带 `--chat <chatId>` 复用原 Orca 会话（若原会话已关闭/不存在则自动重建）；同时完整保留原 `webhook.call` HTTP POST 模式（`dispatchMode = webhook`）无损兼容。Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
-- **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot（`orca-cli` 模式下仅填 Bot 名即可路由，无需任何 URL）。
+- **`/<别名或Bot名>` 路径式多 Bot 路由（支持带空格 Bot 名与短别名映射）**：白名单群通过 `@机器人 /<别名或Bot名> <需求>` 精准触发对应 Orca Bot（大小写不敏感、按最长前缀匹配并校验空白/结尾边界，避免 `/Volt2` 误匹配 `/Volt`；完整支持「`充电专家 Volt`」「`大元帅 Boss`」等带空格 Bot 名）；私聊默认直通 `targetBot`，亦支持 `/<别名或Bot名> <需求>` 按需路由到 `botRoutes` 中的其他 Bot（`orca-cli` 模式下支持 `Volt=充电专家 Volt` 短别名映射或直接填真实 Bot 名，无需任何 URL）。
 - **跨会话上下文与附件自动落盘**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。私聊直发、引用消息与合并转发子消息中的**日志文件 / 压缩包 / 图片 / 音视频附件**自动通过飞书 `im:resource` 接口流式下载到本机只读文件（严格清洗文件名防路径穿越，单文件大小上限熔断，过期自动清理），并将本地绝对路径附给 Orca Bot；缺失权限或超限时优雅降级为中文提示，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
 - **群聊进阶（均为 opt-in）**：Owner 可在白名单群内免 `@机器人` 直接发送 `/<BotName> <需求>`；群聊请求的进度与结果可改为**私密回复到 Owner 私聊**（附「回到来源群聊」AppLink 跳转按钮），群内不留痕。
 - **一键创建飞书机器人 + 接入向导**：面板里点一下、在飞书里确认一次，即自动创建最小权限的机器人应用、写入 App ID / Secret 并连上长连接，创建者首次私聊时核对账号后自动认主；Orca 侧在默认 `orca-cli` 模式下只需执行一条给 Bot 挂 MCP 工具的现成命令即可开聊。
@@ -92,7 +92,7 @@ orca plugin dev load ./orca-lark-bot --json
 - 执行 Step 1 后，Bot 下次启动 MCP 工具时会自动向插件报到（或者 Bot 第一次回调时），清单里的「MCP 工具」随即变为完成。
 - 仅当切换到 `webhook` 模式时，才需要执行可选的 Step 2 并在 Orca 自动化卡片上点 **Copy URL** 粘贴到面板（URL 只保存在插件设置里，面板只显示脱敏预览）。
 
-手动执行时，把命令中的 `<BotName>` 换成本机 Orca Bot 名称（例如 `MyBot`），`<PLUGIN_DIR>` 换成插件目录（路径含空格时保留单引号）：
+手动执行时，把命令中的 `<BotName>` 换成本机 Orca Bot 名称（若名称含空格如 `大元帅 Boss`、`充电专家 Volt`，请加单引号 `--bot '大元帅 Boss'`），`<PLUGIN_DIR>` 换成插件目录（路径含空格时保留单引号）：
 
 ### Step 1：为 Bot 挂载回传 MCP 工具（一次性）
 
@@ -147,25 +147,29 @@ orca automations create \
    - **一键创建的应用**：插件记下了创建者账号（面板显示 `Awaiting First DM`）。创建者第一次私聊机器人时，只有发送者的 open_id 与创建者完全一致，才自动完成认主（已实测：创建者本人第一次私聊即自动认主；这条消息不会唤醒 Bot，按提示重新发送需求即可）。其他账号私聊不会被认主，面板会提示改用配对码；
    - **其他情况**（手动创建，或者没拿到创建者账号、核对不一致）：点击「**生成配对码**」，在飞书私聊该机器人发送 `/pair <6位配对码>` 完成 Owner 认主；
 5. 开始使用：
-   - **私聊（DM）**：直接发消息默认直通 `Target Orca Bot`；若在插件设置 `botRoutes` 中配置了额外路由，可用 `/<BotName> <需求>`（例如 `/Coder 帮我跑单测`）精准路由到对应 Bot；
-   - **白名单群**：在插件设置 `allowedChatIds` 填入群 `chat_id`（多个以逗号或换行分隔，或填 `*` 放行机器人所在的全部群聊；仍仅限已配对 Owner 触发）后，群内发送 `@机器人 /<BotName> <需求>`（例如 `@机器人 /MyBot 帮我看下当前分支改动`，大小写不敏感）即可触发。
+   - **私聊（DM）**：直接发消息默认直通 `Target Orca Bot`（支持带空格 Bot 名，如 `大元帅 Boss`）；若在插件设置 `botRoutes` 中配置了额外路由或短别名，可用 `/<别名或Bot名> <需求>`（例如 `/Volt 帮我看下充电曲线` 或 `/充电专家 Volt 帮我看下充电曲线`）精准路由到对应真实 Bot；
+   - **白名单群**：在插件设置 `allowedChatIds` 填入群 `chat_id`（多个以逗号或换行分隔，或填 `*` 放行机器人所在的全部群聊；仍仅限已配对 Owner 触发）后，群内发送 `@机器人 /<别名或Bot名> <需求>`（例如 `@机器人 /Volt 帮我看下当前分支改动` 或 `@机器人 /充电专家 Volt 帮我看下当前分支改动`，大小写不敏感）即可触发。
 
 ### 多 Bot 路由配置（可选）
 
-在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 中配置额外 Bot（也记得给每个额外 Bot 挂一次 `lark-bridge` MCP 工具）：
+在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 中配置额外 Bot（也记得给每个额外真实 Bot 挂一次 `lark-bridge` MCP 工具，面板「接入向导」会自动生成已单引号转义的现成命令）：
 
-- **`orca-cli` 模式（默认，无需 URL）**：按每行一个、逗号分隔或 JSON 数组直接填写 Bot 名称即可：
+- **`orca-cli` 模式（默认，无需 URL）**：支持配置 **`短别名=真实 Bot 名`**（每行一条或 JSON 对象 `{"Volt": "充电专家 Volt"}`），也兼容按每行一个、逗号分隔或 JSON 数组直接填写**带空格的真实 Bot 名**：
 
 ```text
-Coder
-Reviewer
+Volt=充电专家 Volt
+Flex=音频专家 Flex
+Lux=稳定性专家 Lux
+Boss=大元帅 Boss
 ```
 
-- **`webhook` 模式**：按每行 `BotName=WebhookURL` 或 JSON 对象配置：
+> 配置 `Volt=充电专家 Volt` 后，飞书中输入 `/Volt hello` 或 `/充电专家 Volt hello`（大小写不敏感，按最长前缀匹配并要求前缀后紧跟空白、冒号或消息结尾，防止 `/Volt2` 误匹配 `/Volt`）均会路由到真实 Orca Bot `充电专家 Volt`，提取出的任务正文为 `hello`，且同一话题中混用短别名与真实名会复用同一个 Orca 会话。
+
+- **`webhook` 模式**：按每行 `BotName=WebhookURL`（支持带空格 Bot 名，或 `Alias=Real Bot Name=WebhookURL`）或 JSON 对象配置：
 
 ```text
 Coder=https://<webhook-url-for-coder>
-Reviewer=https://<webhook-url-for-reviewer>
+充电专家 Volt=https://<webhook-url-for-volt>
 ```
 
 > Webhook URL 仅保存在插件配置中，日志、错误提示与右侧面板均只展示脱敏路由名，绝不回显明文 URL 或密钥。

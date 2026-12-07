@@ -199,13 +199,18 @@ export interface BridgeSettings {
 }
 
 export interface BotRouteEntry {
+  /** Route trigger token or short alias (for example `Volt` or `充电专家 Volt`). */
   name: string
+  /** Resolved local Orca Bot name when `name` is a short alias (defaults to `name`). */
+  targetBot?: string
   webhookUrl: string
   isDefault: boolean
 }
 
 export interface BotRouteSummary {
   name: string
+  /** Present when `name` is a short alias pointing to a distinct local Orca Bot name. */
+  targetBot?: string
   webhookConfigured: boolean
   webhookUrlPreview: string
   isDefault: boolean

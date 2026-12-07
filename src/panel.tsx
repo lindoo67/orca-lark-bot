@@ -30,7 +30,13 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
-import { buildAutomationCommand, buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
+import {
+  buildAutomationCommand,
+  buildExtraRouteMcpCommands,
+  buildMcpToolCommand,
+  buildSetupChecklist,
+  formatRouteBadgeLabel
+} from './setup-guide'
 import {
   DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY,
   isDispatchMode,
@@ -588,6 +594,27 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
               label="挂载 MCP 工具命令"
               wrap
             />
+            {(() => {
+              const extraCmds = buildExtraRouteMcpCommands(
+                setupInfo.mcpBridgePath,
+                snap.targetBot,
+                snap.routes
+              )
+              if (extraCmds.length === 0) return null
+              return (
+                <Stack gap="xs">
+                  <Text size="xs" muted>
+                    已配置额外路由 Bot，也请分别为其挂载一次回传工具：
+                  </Text>
+                  <CodeView
+                    code={extraCmds.join('\n')}
+                    language="bash"
+                    label="额外路由 Bot 挂载命令"
+                    wrap
+                  />
+                </Stack>
+              )
+            })()}
             {setupInfo.pluginDir ? (
               <Text size="xs" muted>
                 插件目录：<Code>{setupInfo.pluginDir}</Code>
@@ -763,7 +790,7 @@ export default function LarkBotPanel() {
                   key={route.name}
                   tone={snap.dispatchMode === 'orca-cli' || route.webhookConfigured ? 'success' : 'warning'}
                 >
-                  {`/${route.name}`}
+                  {formatRouteBadgeLabel(route)}
                 </Badge>
               ))}
             </Row>
@@ -771,7 +798,7 @@ export default function LarkBotPanel() {
           <Text size="xs" muted>
             白名单群请使用 <Code>{`@机器人 /${snap.targetBot} <需求>`}</Code>
             {snap.allowGroupPrefixWithoutMention ? '（Owner 可省略 @机器人）' : ''}；私聊默认直通，也可通过{' '}
-            <Code>{'/<BotName> <需求>'}</Code> 路由到已配置的额外 Bot。
+            <Code>{'/<别名或Bot名> <需求>'}</Code>（支持带空格 Bot 名与 <Code>Volt=充电专家 Volt</Code> 短别名）路由到已配置的额外 Bot。
           </Text>
           <Row justify="between" align="center">
             <Text size="sm" muted>
@@ -1025,7 +1052,7 @@ export default function LarkBotPanel() {
           />
           <Input
             label="Target Orca Bot"
-            placeholder="MyBot"
+            placeholder="MyBot（支持带空格名称，如 大元帅 Boss）"
             value={read(targetBotDraftAtom)}
             onChange={(val) => set(targetBotDraftAtom, val)}
           />
@@ -1055,7 +1082,8 @@ export default function LarkBotPanel() {
               <Text size="xs" muted>
                 当前为 Orca CLI 模式：无需填写 Webhook URL；可指定 Orca CLI 可执行文件绝对路径（如{' '}
                 <Code>/home/ubuntu/.local/bin/orca-ide</Code>），留空则自动探测本机 Orca CLI（避开系统{' '}
-                <Code>/usr/bin/orca</Code> 屏幕阅读器）；多 Bot 路由在 Additional Bot Routes 中直接填 Bot 名即可。
+                <Code>/usr/bin/orca</Code> 屏幕阅读器）；多 Bot 路由在 Additional Bot Routes 中支持{' '}
+                <Code>短别名=真实 Bot 名</Code>（如 <Code>Volt=充电专家 Volt</Code>）或直接填真实 Bot 名。
               </Text>
             </Stack>
           )}

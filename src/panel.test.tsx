@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import { buildMcpToolCommand } from './setup-guide'
+import { buildExtraRouteMcpCommands, buildMcpToolCommand, formatRouteBadgeLabel } from './setup-guide'
 import type { BridgeSnapshot } from './types'
 
 let view: TestPanel | undefined
@@ -663,6 +663,64 @@ test('orca-cli mode setup wizard and route badges never block on missing webhook
   assert.equal(view.find({ label: 'Orca CLI Path' }), null)
   assert.ok(view.find({ type: 'ListItem', label: 'Webhook URL' }))
   assert.ok(view.find({ label: 'Orca Bot Webhook URL' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('renders spaced Bot names, /Alias → Real Bot route badges, and deduplicated single-quoted extra MCP commands', async () => {
+  assert.equal(formatRouteBadgeLabel({ name: 'Coder' }), '/Coder')
+  assert.equal(formatRouteBadgeLabel({ name: '充电专家 Volt', targetBot: '充电专家 Volt' }), '/充电专家 Volt')
+  assert.equal(formatRouteBadgeLabel({ name: 'Volt', targetBot: '充电专家 Volt' }), '/Volt → 充电专家 Volt')
+
+  const extraCmds = buildExtraRouteMcpCommands('/opt/orca-lark-bot/scripts/mcp-bridge.mjs', '大元帅 Boss', [
+    { name: '大元帅 Boss' },
+    { name: 'Boss', targetBot: '大元帅 Boss' },
+    { name: 'Volt', targetBot: '充电专家 Volt' },
+    { name: '充电专家 Volt' }
+  ])
+  assert.deepEqual(extraCmds, [
+    `orca bot tools add "node '/opt/orca-lark-bot/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '充电专家 Volt'`
+  ])
+
+  const state = makeSnapshot({
+    targetBot: '大元帅 Boss',
+    dispatchMode: 'orca-cli',
+    webhookConfigured: false,
+    webhookUrlPreview: '',
+    routes: [
+      { name: '大元帅 Boss', webhookConfigured: false, webhookUrlPreview: '', isDefault: true },
+      { name: 'Boss', targetBot: '大元帅 Boss', webhookConfigured: false, webhookUrlPreview: '', isDefault: false },
+      { name: 'Volt', targetBot: '充电专家 Volt', webhookConfigured: false, webhookUrlPreview: '', isDefault: false }
+    ],
+    setup: {
+      pluginDir: '/opt/orca-lark-bot',
+      mcpBridgePath: '/opt/orca-lark-bot/scripts/mcp-bridge.mjs',
+      pluginDirSource: 'module'
+    }
+  })
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Badge', text: '大元帅 Boss' }))
+  assert.ok(view.find({ type: 'Badge', text: '/Boss → 大元帅 Boss' }))
+  assert.ok(view.find({ type: 'Badge', text: '/Volt → 充电专家 Volt' }))
+  const commands = codeViews(view)
+  assert.ok(
+    commands.includes(
+      `orca bot tools add "node '/opt/orca-lark-bot/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '大元帅 Boss'`
+    )
+  )
+  assert.ok(
+    commands.includes(
+      `orca bot tools add "node '/opt/orca-lark-bot/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '充电专家 Volt'`
+    )
+  )
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

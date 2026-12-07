@@ -65,7 +65,7 @@ export default defineCheck({
       targetBot: 'MyBot',
       dispatchMode: 'orca-cli',
       webhookUrl: '',
-      botRoutes: 'Coder\nReviewer',
+      botRoutes: 'Coder\nReviewer\nVolt=充电专家 Volt',
       allowedChatIds: 'oc_group_alpha'
     },
     secrets: {

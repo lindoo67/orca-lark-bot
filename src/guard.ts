@@ -1,6 +1,5 @@
 import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
-import { findBotRouteByName } from './routes'
 import type {
   BotRouteEntry,
   ConversationBinding,
@@ -69,26 +68,90 @@ export function extractPairingAttempt(text: string): string | null {
   return null
 }
 
+export type BotRouteMatchResult =
+  | {
+      matched: true
+      route: BotRouteEntry
+      /** Resolved real Orca Bot name (`route.targetBot ?? route.name`). */
+      targetBot: string
+      /** Canonical route alias or real Bot name that matched after `/`. */
+      matchedTrigger: string
+      prompt: string
+    }
+  | { matched: false; prompt: string }
+
 /**
- * Matches `/<BotName>` path-style prefix (case-insensitive exact token match against
- * configured bot routes, followed by whitespace, newline, colon, or end of text).
- * Does NOT false-match longer names (e.g. `/MyBot2` will not match `MyBot`).
+ * Matches `/<AliasOrBotName>` path-style prefix using case-insensitive longest-prefix matching
+ * across configured routes (matching both route alias `name` and real `targetBot`, including names
+ * with internal spaces such as `/充电专家 Volt hello`).
+ * Requires end-of-message, whitespace, or colon (`:` / `：`) immediately after the prefix so
+ * `/Volt2` or `/MyBot2` never false-matches `/Volt` or `/MyBot`.
  */
 export function extractBotRouteCommand(
   text: string,
   routes: readonly BotRouteEntry[],
   options: { stripMentions?: boolean } = {}
-): { matched: true; route: BotRouteEntry; prompt: string } | { matched: false; prompt: string } {
+): BotRouteMatchResult {
   const clean = options.stripMentions === false ? text.trim() : stripLeadingMentions(text)
-  const match = /^\/([^\s/:：]+)(?:$|[\s:：])[:：]?\s*([\s\S]*)$/.exec(clean)
-  if (!match) {
+  if (!clean.startsWith('/') || clean.length <= 1) {
     return { matched: false, prompt: clean }
   }
-  const route = findBotRouteByName(routes, match[1])
-  if (!route) {
-    return { matched: false, prompt: clean }
+
+  interface RoutePrefixCandidate {
+    trigger: string
+    triggerLower: string
+    route: BotRouteEntry
+    targetBot: string
+    isExplicitName: boolean
   }
-  return { matched: true, route, prompt: match[2].trim() }
+
+  const candidates: RoutePrefixCandidate[] = []
+  for (const route of routes) {
+    const name = route.name.trim()
+    const targetBot = route.targetBot?.trim() || name
+    if (name) {
+      candidates.push({
+        trigger: name,
+        triggerLower: name.toLowerCase(),
+        route,
+        targetBot,
+        isExplicitName: true
+      })
+    }
+    if (targetBot && targetBot.toLowerCase() !== name.toLowerCase()) {
+      candidates.push({
+        trigger: targetBot,
+        triggerLower: targetBot.toLowerCase(),
+        route,
+        targetBot,
+        isExplicitName: false
+      })
+    }
+  }
+
+  candidates.sort((a, b) => {
+    const lenDiff = b.trigger.length - a.trigger.length
+    if (lenDiff !== 0) return lenDiff
+    return Number(b.isExplicitName) - Number(a.isExplicitName)
+  })
+
+  const body = clean.slice(1)
+  for (const cand of candidates) {
+    if (body.length < cand.trigger.length) continue
+    if (body.slice(0, cand.trigger.length).toLowerCase() !== cand.triggerLower) continue
+    const rest = body.slice(cand.trigger.length)
+    if (rest !== '' && !/^[\s:：]/.test(rest)) continue
+    const prompt = rest.replace(/^(?:[:：]\s*|\s+)/, '').trim()
+    return {
+      matched: true,
+      route: cand.route,
+      targetBot: cand.targetBot,
+      matchedTrigger: cand.trigger,
+      prompt
+    }
+  }
+
+  return { matched: false, prompt: clean }
 }
 
 /** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
@@ -380,19 +443,22 @@ export function evaluateIncomingMessage(
     // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
     const routeMatch = extractBotRouteCommand(msg.text, routes)
     const selectedRoute = routeMatch.matched ? routeMatch.route : defaultRoute
+    const resolvedTargetBot = routeMatch.matched
+      ? routeMatch.targetBot
+      : (defaultRoute.targetBot?.trim() || defaultRoute.name)
     const promptText = routeMatch.matched ? routeMatch.prompt : msg.text.trim()
     if (!promptText) {
       return {
         action: 'reply_only',
         reason: 'empty_prompt',
         replyText: routeMatch.matched
-          ? `请在 \`/${selectedRoute.name}\` 后附带具体任务内容。`
+          ? `请在 \`/${routeMatch.matchedTrigger}\` 后附带具体任务内容。`
           : '请输入具体需求内容后再发送给 Orca Bot。'
       }
     }
     return {
       action: 'dispatch',
-      targetBot: selectedRoute.name,
+      targetBot: resolvedTargetBot,
       webhookUrl: selectedRoute.webhookUrl,
       promptText,
       replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
@@ -424,7 +490,7 @@ export function evaluateIncomingMessage(
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',
-      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${routeMatch.route.name}\` 唤醒 Orca Bot。`
+      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${routeMatch.matchedTrigger}\` 唤醒 Orca Bot。`
     }
   }
 
@@ -432,13 +498,13 @@ export function evaluateIncomingMessage(
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.route.name} 帮我看下当前分支改动\`。`
+      replyText: `请在 \`/${routeMatch.matchedTrigger}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.matchedTrigger} 帮我看下当前分支改动\`。`
     }
   }
 
   return {
     action: 'dispatch',
-    targetBot: routeMatch.route.name,
+    targetBot: routeMatch.targetBot,
     webhookUrl: routeMatch.route.webhookUrl,
     promptText: routeMatch.prompt,
     replyInThreadPreferred: true

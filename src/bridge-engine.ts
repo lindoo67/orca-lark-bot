@@ -242,7 +242,7 @@ export class BridgeEngine {
     const owner = this.store.getOwnerState()
     const snapshot: BridgeSnapshot = {
       connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
-      targetBot: defaultRoute.name,
+      targetBot: defaultRoute.targetBot?.trim() || defaultRoute.name,
       dispatchMode: settings.dispatchMode,
       orcaCliPath: settings.orcaCliPath,
       appId: settings.appId,
