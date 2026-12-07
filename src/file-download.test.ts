@@ -23,26 +23,46 @@ import {
   buildSessionDirName,
   cleanupExpiredDownloads,
   cleanupExpiredFiles,
+  createRequestResourceDownloader,
   downloadAndSaveResource,
   extractMessageResources,
   FeishuResourceError,
+  fetchFeishuMessageResource,
+  FILE_CONTEXT_TIMEOUT_MS,
+  FILE_DOWNLOAD_TIMEOUT_MS,
+  normalizeFileDownloadConfig,
   parseContentDispositionFileName,
   resolveDownloadDir,
+  resolveTimeoutMs,
   sanitizeBotDirName,
   sanitizeFileName
 } from './lark/file-download'
 import {
   BARE_FORWARD_TASK,
+  buildMessageContext,
   OWNER_REQUEST_HEADER,
   UNTRUSTED_CONTEXT_CLOSE,
   UNTRUSTED_CONTEXT_OPEN
 } from './lark/message-context'
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
-import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
+import { FEISHU_RESOURCE_TIMEOUT_MS, type LarkIncomingMessage, type LarkMessageItem } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
-import { validateFileDownloadDir, validateFileMaxSizeMb, validateFileRetentionDays } from './types'
+import {
+  DEFAULT_FILE_CONTEXT_TIMEOUT_SEC,
+  DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,
+  validateFileContextTimeoutSec,
+  validateFileDownloadDir,
+  validateFileDownloadTimeoutSec,
+  validateFileMaxSizeMb,
+  validateFileRetentionDays
+} from './types'
 import * as main from './worker'
-import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
+import {
+  getActiveBridgeController,
+  parseSettings,
+  SECRET_APP_SECRET,
+  setWorkerTestOverrides
+} from './worker'
 
 const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
 const tempDirs: string[] = []
@@ -1115,4 +1135,522 @@ test('cleanupExpiredDownloads (and cleanupExpiredFiles) recursively cleans <bot>
   assert.equal(updated.fileDownloadDir, '')
   assert.equal(updated.fileMaxSizeMb, 40)
   assert.equal(updated.fileRetentionDays, 0)
+})
+
+test('fileDownloadTimeoutSec and fileContextTimeoutSec defaults (120/180), validator bounds, parseSettings clamping, and atomic updateSettings rejection', async () => {
+  // 1) Default constants: 120s single-file, 180s batch context.
+  assert.equal(DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC, 120)
+  assert.equal(DEFAULT_FILE_CONTEXT_TIMEOUT_SEC, 180)
+  assert.equal(FILE_DOWNLOAD_TIMEOUT_MS, 120_000)
+  assert.equal(FILE_CONTEXT_TIMEOUT_MS, 180_000)
+  assert.equal(FEISHU_RESOURCE_TIMEOUT_MS, 120_000)
+
+  // 2) `resolveTimeoutMs` semantics.
+  assert.equal(resolveTimeoutMs(undefined, 120_000), 120_000)
+  assert.equal(resolveTimeoutMs(45_000, 120_000), 45_000)
+  assert.equal(resolveTimeoutMs(0, 120_000), null)
+  assert.equal(resolveTimeoutMs(-1, 120_000), null)
+  assert.equal(resolveTimeoutMs(-1000, 120_000), null)
+  assert.equal(resolveTimeoutMs(null, 120_000), null)
+  assert.equal(resolveTimeoutMs(Number.NaN, 120_000), null)
+
+  // 3) Validators accept integers and integer strings in -1..3600 (normalizing -0 to +0) and reject out-of-range/non-integers.
+  for (const fn of [validateFileDownloadTimeoutSec, validateFileContextTimeoutSec]) {
+    assert.deepEqual(fn(-1), { ok: true, value: -1 })
+    assert.deepEqual(fn('-1'), { ok: true, value: -1 })
+    assert.deepEqual(fn(0), { ok: true, value: 0 })
+    const minusZero = fn('-0')
+    assert.equal(minusZero.ok, true)
+    if (minusZero.ok) assert.equal(Object.is(minusZero.value, 0), true)
+    assert.deepEqual(fn(1), { ok: true, value: 1 })
+    assert.deepEqual(fn(120), { ok: true, value: 120 })
+    assert.deepEqual(fn(' 3600 '), { ok: true, value: 3600 })
+
+    assert.equal(fn(-2).ok, false)
+    assert.equal(fn('-2').ok, false)
+    assert.equal(fn(3601).ok, false)
+    assert.equal(fn('3601').ok, false)
+    assert.equal(fn(1.5).ok, false)
+    assert.equal(fn('12.5').ok, false)
+    assert.equal(fn('').ok, false)
+    assert.equal(fn('   ').ok, false)
+    assert.equal(fn('abc').ok, false)
+    assert.equal(fn(Number.NaN).ok, false)
+    assert.equal(fn(Number.POSITIVE_INFINITY).ok, false)
+    assert.equal(fn(null).ok, false)
+    assert.equal(fn(undefined).ok, false)
+    assert.equal(fn(true).ok, false)
+  }
+
+  // 4) `parseSettings` and `normalizeFileDownloadConfig` defaults and boundary clamping.
+  const defaults = parseSettings({})
+  assert.equal(defaults.fileDownloadTimeoutSec, 120)
+  assert.equal(defaults.fileContextTimeoutSec, 180)
+  const normDefaults = normalizeFileDownloadConfig({})
+  assert.equal(normDefaults.downloadTimeoutMs, 120_000)
+  assert.equal(normDefaults.contextTimeoutMs, 180_000)
+
+  const clampedLow = parseSettings({ fileDownloadTimeoutSec: -50, fileContextTimeoutSec: -0.2 })
+  assert.equal(clampedLow.fileDownloadTimeoutSec, -1)
+  assert.equal(Object.is(clampedLow.fileContextTimeoutSec, 0), true)
+  const normUnlimitedZero = normalizeFileDownloadConfig({ fileDownloadTimeoutSec: 0, fileContextTimeoutSec: 0 })
+  assert.equal(normUnlimitedZero.downloadTimeoutMs, null)
+  assert.equal(normUnlimitedZero.contextTimeoutMs, null)
+  const normUnlimitedNeg = normalizeFileDownloadConfig({ fileDownloadTimeoutSec: -1, fileContextTimeoutSec: -1 })
+  assert.equal(normUnlimitedNeg.downloadTimeoutMs, null)
+  assert.equal(normUnlimitedNeg.contextTimeoutMs, null)
+
+  const clampedHigh = parseSettings({ fileDownloadTimeoutSec: 9999, fileContextTimeoutSec: 'invalid' })
+  assert.equal(clampedHigh.fileDownloadTimeoutSec, 3600)
+  assert.equal(clampedHigh.fileContextTimeoutSec, 180)
+  const normHigh = normalizeFileDownloadConfig({ fileDownloadTimeoutSec: 9999, fileContextTimeoutSec: 5000 })
+  assert.equal(normHigh.downloadTimeoutMs, 3_600_000)
+  assert.equal(normHigh.contextTimeoutMs, 3_600_000)
+
+  // 5) Worker snapshot defaults and `bridge.updateSettings` atomic validation.
+  const dir = await createTempDir()
+  const { worker, host } = await setupBridgeHarness(dir)
+  const initialSnap = await worker.request('bridge.getSnapshot')
+  assert.equal(initialSnap.fileDownloadTimeoutSec, 120)
+  assert.equal(initialSnap.fileContextTimeoutSec, 180)
+
+  await assert.rejects(
+    worker.request('bridge.updateSettings', {
+      fileMaxSizeMb: 77,
+      fileDownloadTimeoutSec: -2
+    }),
+    /fileDownloadTimeoutSec/
+  )
+  assert.equal(host.data().settings.fileMaxSizeMb, 2, 'bad fileDownloadTimeoutSec never half-applies')
+
+  await assert.rejects(
+    worker.request('bridge.updateSettings', {
+      fileMaxSizeMb: 77,
+      fileContextTimeoutSec: 3601
+    }),
+    /fileContextTimeoutSec/
+  )
+  assert.equal(host.data().settings.fileMaxSizeMb, 2, 'bad fileContextTimeoutSec never half-applies')
+
+  const savedZero = await worker.request('bridge.updateSettings', {
+    fileDownloadTimeoutSec: 0,
+    fileContextTimeoutSec: -1
+  })
+  assert.equal(savedZero.fileDownloadTimeoutSec, 0)
+  assert.equal(savedZero.fileContextTimeoutSec, -1)
+  assert.equal(host.data().settings.fileDownloadTimeoutSec, 0)
+  assert.equal(host.data().settings.fileContextTimeoutSec, -1)
+
+  const savedCustom = await worker.request('bridge.updateSettings', {
+    fileDownloadTimeoutSec: 45,
+    fileContextTimeoutSec: 300
+  })
+  assert.equal(savedCustom.fileDownloadTimeoutSec, 45)
+  assert.equal(savedCustom.fileContextTimeoutSec, 300)
+})
+
+test('custom positive timeouts take effect independently for single-file downloads and batch context downloads', async () => {
+  const dir = await createTempDir()
+  const transport = new MockLarkTransport()
+
+  // 1) Single-file timeout (`timeoutMs: 35`) aborts a slow file and cleans up `.part`, while a second fast file in the same unlimited-context batch succeeds.
+  let slowFileAborted = false
+  transport.resourceLookup.set('om_batch:file_slow', async (params) => {
+    await new Promise<void>((_, reject) => {
+      params.signal?.addEventListener(
+        'abort',
+        () => {
+          slowFileAborted = true
+          reject(params.signal?.reason ?? new Error('per-file timeout'))
+        },
+        { once: true }
+      )
+    })
+    throw new Error('unreachable')
+  })
+  transport.resourceLookup.set('om_batch:file_fast', 'FAST_LOG_OK\n')
+
+  const postWithTwoFiles = JSON.stringify({
+    title: '',
+    content: [
+      [
+        { tag: 'file', file_key: 'file_slow', file_name: 'stalled.log' },
+        { tag: 'file', file_key: 'file_fast', file_name: 'recovered.log' }
+      ]
+    ]
+  })
+
+  // Direct `downloadAndSaveResource` with custom `timeoutMs: 35` degrades to 下载超时 and leaves no `.part` file.
+  const slowOutcome = await downloadAndSaveResource({
+    transport,
+    messageId: 'om_batch',
+    resource: { type: 'file', fileKey: 'file_slow', rawFileName: 'stalled.log', kindLabel: '文件' },
+    downloadDir: dir,
+    maxBytes: 1024 * 1024,
+    timeoutMs: 35,
+    targetBot: 'Rotta',
+    conversationKey: 'conv_custom_timeout'
+  })
+  assert.equal(slowFileAborted, true)
+  assert.equal(slowOutcome.ok, false)
+  if (!slowOutcome.ok) assert.equal(slowOutcome.reason, '下载超时')
+  assert.deepEqual(await readdir(dir).catch(() => [] as string[]), [])
+
+  // With a short per-file timeout (`35ms`) and unlimited batch context timeout (`0`), file 1 times out while file 2 still downloads!
+  slowFileAborted = false
+  const perFileBoundedDownloader = createRequestResourceDownloader({
+    transport,
+    config: {
+      ...normalizeFileDownloadConfig({
+        fileDownloadEnabled: true,
+        fileDownloadDir: dir,
+        fileMaxSizeMb: 2,
+        fileContextTimeoutSec: 0
+      }),
+      downloadTimeoutMs: 35
+    },
+    targetBot: 'Rotta',
+    conversationKey: 'conv_mixed_batch'
+  })
+  const mixedCtx = await buildMessageContext({
+    transport,
+    msg: incomingMsg({
+      messageId: 'om_batch',
+      messageType: 'post',
+      rawContent: postWithTwoFiles,
+      text: '[文件: stalled.log] [文件: recovered.log]'
+    }),
+    downloader: perFileBoundedDownloader,
+    timeoutMs: 0
+  })
+  assert.equal(slowFileAborted, true)
+  assert.equal(mixedCtx.directAttachments?.length, 2)
+  assert.equal(mixedCtx.directAttachments?.[0], '[文件: stalled.log未下载: 下载超时]')
+  assert.match(mixedCtx.directAttachments?.[1] ?? '', /^\[附件已下载\] 本地只读路径: .*recovered\.log/)
+
+  // 2) Verify configured positive `fileDownloadTimeoutSec` (e.g. 45s) passes 45_000 ms all the way to `AbortSignal.timeout`.
+  const recordedTimeouts: number[] = []
+  const origAbortTimeout = AbortSignal.timeout.bind(AbortSignal)
+  AbortSignal.timeout = ((ms: number) => {
+    recordedTimeouts.push(ms)
+    return origAbortTimeout(ms)
+  }) as typeof AbortSignal.timeout
+  try {
+    const fetchImpl = (async (url: string | URL) => {
+      if (String(url).endsWith('/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-tok-1234567890123456', expire: 7200 }))
+      }
+      return new Response('CUSTOM_45S_OK\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain', 'Content-Length': '14' }
+      })
+    }) as typeof fetch
+    const direct = new FeishuDirectTransport({
+      appId: 'cli_t',
+      appSecret: 'sec_t',
+      domain: 'https://open.feishu.cn',
+      fetchImpl
+    })
+    const dl45 = createRequestResourceDownloader({
+      transport: direct,
+      config: normalizeFileDownloadConfig({
+        fileDownloadEnabled: true,
+        fileDownloadDir: dir,
+        fileDownloadTimeoutSec: 45,
+        fileContextTimeoutSec: 90
+      }),
+      targetBot: 'Rotta',
+      conversationKey: 'conv_45s'
+    })
+    assert.ok(dl45)
+    const lines = await dl45.resolveMessageAttachments(
+      'om_45',
+      'file',
+      JSON.stringify({ file_key: 'fk_45', file_name: 'custom45.log' })
+    )
+    assert.equal(lines.length, 1)
+    assert.match(lines[0], /custom45\.log/)
+    assert.ok(recordedTimeouts.length > 0)
+    assert.equal(
+      recordedTimeouts.every((ms) => ms === 45_000),
+      true,
+      `expected every AbortSignal.timeout call to use 45000ms, got ${JSON.stringify(recordedTimeouts)}`
+    )
+  } finally {
+    AbortSignal.timeout = origAbortTimeout
+  }
+})
+
+test('0 and -1 unlimited timeout modes disable AbortSignal.timeout (no legacy 15s/30s fallback) across fetchFeishuMessageResource, downloadAndSaveResource, buildMessageContext, and BridgeEngine while preserving external cancellation signals', async () => {
+  const dir = await createTempDir()
+  const origAbortTimeout = AbortSignal.timeout.bind(AbortSignal)
+  let abortTimeoutCalls: number[] = []
+
+  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+    const u = String(url)
+    if (u.endsWith('/tenant_access_token/internal')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-unlimited-token-123456', expire: 7200 }))
+    }
+    // Stream multiple chunks asynchronously after micro-delays while honoring `init.signal`.
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      async start(ctrl) {
+        for (const part of ['CHUNK_1\n', 'CHUNK_2\n', 'CHUNK_3\n']) {
+          init?.signal?.throwIfAborted()
+          await origSetTimeoutPromise(5)
+          init?.signal?.throwIfAborted()
+          ctrl.enqueue(encoder.encode(part))
+        }
+        ctrl.close()
+      }
+    })
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="huge-trace.log"'
+      }
+    })
+  }) as typeof fetch
+
+  function origSetTimeoutPromise(ms: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, ms))
+  }
+
+  class FakeSdkClient {
+    request = async () => ({ code: 0, data: {} })
+  }
+  const direct = new FeishuDirectTransport({
+    appId: 'cli_u',
+    appSecret: 'sec_u',
+    domain: 'https://open.feishu.cn',
+    fetchImpl
+  })
+  const sdk = new FeishuNodeSdkTransport(
+    { Client: FakeSdkClient, WSClient: class {}, EventDispatcher: class {} } as unknown as ConstructorParameters<
+      typeof FeishuNodeSdkTransport
+    >[0],
+    { appId: 'cli_u', appSecret: 'sec_u', domain: 'https://open.feishu.cn', fetchImpl }
+  )
+
+  AbortSignal.timeout = ((ms: number) => {
+    abortTimeoutCalls.push(ms)
+    return origAbortTimeout(ms)
+  }) as typeof AbortSignal.timeout
+
+  try {
+    // 1) Direct `fetchFeishuMessageResource` and transport `downloadMessageResource` with `0` and `-1`:
+    //    NEVER invokes `AbortSignal.timeout` (no fallback to FEISHU_RESOURCE_TIMEOUT_MS!).
+    for (const unlimitedVal of [0, -1] as const) {
+      abortTimeoutCalls = []
+      const directStream = await direct.downloadMessageResource({
+        messageId: `om_direct_${unlimitedVal}`,
+        fileKey: `fk_direct_${unlimitedVal}`,
+        type: 'file',
+        timeoutMs: unlimitedVal
+      })
+      const rA = directStream.body.getReader()
+      const partsA: Uint8Array[] = []
+      for (;;) {
+        const next = await rA.read()
+        if (next.done) break
+        if (next.value) partsA.push(next.value)
+      }
+      assert.equal(Buffer.concat(partsA).toString('utf8'), 'CHUNK_1\nCHUNK_2\nCHUNK_3\n')
+
+      const sdkStream = await sdk.downloadMessageResource({
+        messageId: `om_sdk_${unlimitedVal}`,
+        fileKey: `fk_sdk_${unlimitedVal}`,
+        type: 'file',
+        timeoutMs: unlimitedVal
+      })
+      const rB = sdkStream.body.getReader()
+      const partsB: Uint8Array[] = []
+      for (;;) {
+        const next = await rB.read()
+        if (next.done) break
+        if (next.value) partsB.push(next.value)
+      }
+      assert.equal(Buffer.concat(partsB).toString('utf8'), 'CHUNK_1\nCHUNK_2\nCHUNK_3\n')
+
+      // Also call `fetchFeishuMessageResource` directly with `options.timeoutMs = unlimitedVal`.
+      const rawStream = await fetchFeishuMessageResource({
+        domain: 'https://open.feishu.cn',
+        getToken: async () => 't-tok',
+        fetchImpl,
+        params: { messageId: 'om_raw', fileKey: 'fk_raw', type: 'file' },
+        timeoutMs: unlimitedVal
+      })
+      await rawStream.body.cancel()
+
+      assert.deepEqual(
+        abortTimeoutCalls,
+        [],
+        `expected 0 AbortSignal.timeout calls for timeoutMs=${unlimitedVal}, got ${JSON.stringify(abortTimeoutCalls)}`
+      )
+    }
+
+    // 2) `downloadAndSaveResource` + `buildMessageContext` + full `BridgeEngine` pipeline with `0` and `-1`:
+    //    ZERO `AbortSignal.timeout` calls end-to-end, file saved intact as 0444 read-only!
+    for (const unlimitedSec of [0, -1] as const) {
+      abortTimeoutCalls = []
+      const saved = await downloadAndSaveResource({
+        transport: direct,
+        messageId: `om_dl_${unlimitedSec}`,
+        resource: {
+          type: 'file',
+          fileKey: `fk_dl_${unlimitedSec}`,
+          rawFileName: `unlimited_${unlimitedSec}.log`,
+          kindLabel: '文件'
+        },
+        downloadDir: dir,
+        maxBytes: 5 * 1024 * 1024,
+        timeoutMs: unlimitedSec,
+        targetBot: 'Rotta',
+        conversationKey: `conv_unlimited_${unlimitedSec}`
+      })
+      assert.equal(saved.ok, true)
+      if (saved.ok) {
+        assert.equal(await readFile(saved.localPath, 'utf8'), 'CHUNK_1\nCHUNK_2\nCHUNK_3\n')
+        assert.equal((await stat(saved.localPath)).mode & 0o777, 0o444)
+      }
+      assert.deepEqual(abortTimeoutCalls, [])
+    }
+
+    // Full BridgeEngine / Worker pipeline with `fileDownloadTimeoutSec = -1` and `fileContextTimeoutSec = 0`
+    // using a transport backed by `fetchFeishuMessageResource`!
+    const dispatched: BotDispatchPayload[] = []
+    const realFetchMockTransport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+    realFetchMockTransport.downloadMessageResource = (params) => direct.downloadMessageResource(params)
+
+    setWorkerTestOverrides({
+      createTransport: async () => realFetchMockTransport,
+      createDispatcher: () => ({
+        async dispatch(payload: BotDispatchPayload) {
+          dispatched.push(payload)
+          return { accepted: true, statusCode: 200, attempts: 1 }
+        }
+      }),
+      startCallbackServer: false
+    })
+    const host = mockHost({
+      settings: {
+        appId: 'cli_team_app',
+        domain: 'https://open.feishu.cn',
+        targetBot: 'Rotta',
+        webhookUrl: 'https://orca.local/webhook/rotta',
+        autoConnect: true,
+        fileDownloadEnabled: true,
+        fileDownloadDir: dir,
+        fileMaxSizeMb: 20,
+        fileDownloadTimeoutSec: -1,
+        fileContextTimeoutSec: 0,
+        fileRetentionDays: 7
+      },
+      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+      storage: {
+        'bridge:owner:v1': {
+          ownerOpenId: 'ou_owner',
+          ownerDmChatId: 'oc_owner_dm',
+          pairedAt: 1_795_666_800_000
+        }
+      }
+    })
+    await mountWorker(main, { host })
+    abortTimeoutCalls = []
+    await realFetchMockTransport.simulateIncoming(
+      incomingMsg({
+        messageId: 'om_e2e_unlimited',
+        messageType: 'file',
+        rawContent: JSON.stringify({ file_key: 'fk_e2e_unlimited', file_name: 'e2e-unlimited.log' }),
+        text: '[文件: e2e-unlimited.log]'
+      })
+    )
+    assert.equal(dispatched.length, 1)
+    const [e2ePath] = extractDownloadedPaths(dispatched[0].text)
+    assert.ok(e2ePath)
+    assert.equal(await readFile(e2ePath, 'utf8'), 'CHUNK_1\nCHUNK_2\nCHUNK_3\n')
+    assert.deepEqual(
+      abortTimeoutCalls,
+      [],
+      'full BridgeEngine download with 0/-1 timeouts must never call AbortSignal.timeout'
+    )
+
+    // 3) External cancellation signals (`params.signal` and `engine.dispose()`) still cancel unlimited downloads immediately!
+    const extAbort = new AbortController()
+    let stalledFetchAborted = false
+    const hangingFetch = (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't-hang-tok-123456', expire: 7200 }))
+      }
+      return await new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            stalledFetchAborted = true
+            reject(init.signal?.reason ?? new Error('external signal aborted'))
+          },
+          { once: true }
+        )
+      })
+    }) as typeof fetch
+
+    const hangingDirect = new FeishuDirectTransport({
+      appId: 'cli_h',
+      appSecret: 'sec_h',
+      domain: 'https://open.feishu.cn',
+      fetchImpl: hangingFetch
+    })
+
+    const extDownloadDir = await createTempDir()
+    const pendingUnlimited = downloadAndSaveResource({
+      transport: hangingDirect,
+      messageId: 'om_ext_cancel',
+      resource: { type: 'file', fileKey: 'fk_ext_cancel', rawFileName: 'cancel-me.log', kindLabel: '文件' },
+      downloadDir: extDownloadDir,
+      maxBytes: 10 * 1024 * 1024,
+      timeoutMs: -1,
+      signal: extAbort.signal,
+      targetBot: 'Rotta',
+      conversationKey: 'conv_ext_cancel'
+    })
+    await origSetTimeoutPromise(15)
+    assert.equal(stalledFetchAborted, false, 'unlimited download stays alive while external signal is active')
+    extAbort.abort(new Error('process shutting down'))
+    const cancelledOutcome = await pendingUnlimited
+    assert.equal(stalledFetchAborted, true, 'external signal aborts underlying fetch even when timeoutMs is -1')
+    assert.equal(cancelledOutcome.ok, false)
+    assert.deepEqual(await readdir(extDownloadDir).catch(() => [] as string[]), [])
+
+    // Also verify `engine.dispose()` cancels an in-flight unlimited (`0` / `-1`) BridgeEngine download on worker shutdown!
+    let engineShutdownAborted = false
+    realFetchMockTransport.downloadMessageResource = async (params) => {
+      await new Promise<void>((_, reject) => {
+        params.signal?.addEventListener(
+          'abort',
+          () => {
+            engineShutdownAborted = true
+            reject(new Error('worker disposed'))
+          },
+          { once: true }
+        )
+      })
+      throw new Error('unreachable')
+    }
+    const inFlightIncoming = realFetchMockTransport.simulateIncoming(
+      incomingMsg({
+        messageId: 'om_shutdown_cancel',
+        messageType: 'file',
+        rawContent: JSON.stringify({ file_key: 'fk_shutdown', file_name: 'shutdown.log' }),
+        text: '[文件: shutdown.log]'
+      })
+    )
+    await origSetTimeoutPromise(15)
+    assert.equal(engineShutdownAborted, false)
+    await main.deactivate()
+    await inFlightIncoming
+    assert.equal(engineShutdownAborted, true, 'worker deactivate / engine.dispose() cancels in-flight unlimited download')
+  } finally {
+    AbortSignal.timeout = origAbortTimeout
+  }
 })

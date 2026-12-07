@@ -48,6 +48,8 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     fileDownloadEnabled: true,
     fileDownloadDir: '',
     fileMaxSizeMb: 20,
+    fileDownloadTimeoutSec: 120,
+    fileContextTimeoutSec: 180,
     fileRetentionDays: 7,
     ownerPairing: {},
     recentRequests: [],
@@ -535,6 +537,8 @@ test('file download card displays defaults, validates path/size/retention client
   assert.ok(view.find({ text: /0444 只读权限/ }))
   assert.equal(view.valueOf({ label: 'Download Directory' }), '')
   assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '20')
+  assert.equal(view.valueOf({ label: 'Single File Timeout (s)' }), '120')
+  assert.equal(view.valueOf({ label: 'Context Download Timeout (s)' }), '180')
   assert.equal(view.valueOf({ label: 'File Retention (days)' }), '7')
 
   // Toggle download switch off -> saves immediately.
@@ -566,6 +570,25 @@ test('file download card displays defaults, validates path/size/retention client
   assert.equal(view.valueOf({ label: 'Download Directory' }), '/data/lark-files')
   assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '50')
   assert.equal(view.valueOf({ label: 'File Retention (days)' }), '0')
+
+  // Validate and save Single File Timeout (s) and Context Download Timeout (s), including 0 and -1 unlimited modes.
+  await view.type({ label: 'Single File Timeout (s)' }, '-2', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 2)
+  assert.ok(view.find({ text: /-1–3600/ }))
+
+  await view.type({ label: 'Single File Timeout (s)' }, '0', { replace: true })
+  await view.type({ label: 'Context Download Timeout (s)' }, '-1', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '/data/lark-files',
+    fileMaxSizeMb: 50,
+    fileDownloadTimeoutSec: 0,
+    fileContextTimeoutSec: -1,
+    fileRetentionDays: 0
+  })
+  assert.equal(view.valueOf({ label: 'Single File Timeout (s)' }), '0')
+  assert.equal(view.valueOf({ label: 'Context Download Timeout (s)' }), '-1')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

@@ -13,6 +13,16 @@ export const DEFAULT_FILE_RETENTION_DAYS = 7
 export const MIN_FILE_RETENTION_DAYS = 0
 export const MAX_FILE_RETENTION_DAYS = 365
 
+/** Default single-file download timeout in seconds (0 or -1 disables the single-file timeout). */
+export const DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC = 120
+export const MIN_FILE_DOWNLOAD_TIMEOUT_SEC = -1
+export const MAX_FILE_DOWNLOAD_TIMEOUT_SEC = 3600
+
+/** Default total attachment + context download timeout in seconds (0 or -1 disables the total timeout). */
+export const DEFAULT_FILE_CONTEXT_TIMEOUT_SEC = 180
+export const MIN_FILE_CONTEXT_TIMEOUT_SEC = -1
+export const MAX_FILE_CONTEXT_TIMEOUT_SEC = 3600
+
 /** Display label for the default private download directory when `fileDownloadDir` is empty. */
 export const DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY = '~/.orca-lark-bot-bridge/downloads'
 
@@ -56,7 +66,45 @@ export function validateFileRetentionDays(
   if (num < MIN_FILE_RETENTION_DAYS || num > MAX_FILE_RETENTION_DAYS) {
     return { ok: false, error: `fileRetentionDays must be between ${MIN_FILE_RETENTION_DAYS} and ${MAX_FILE_RETENTION_DAYS} days (got ${num})` }
   }
-  return { ok: true, value: num }
+  return { ok: true, value: num === 0 ? 0 : num }
+}
+
+export function validateFileDownloadTimeoutSec(
+  value: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num)) {
+    return {
+      ok: false,
+      error: `fileDownloadTimeoutSec must be an integer between ${MIN_FILE_DOWNLOAD_TIMEOUT_SEC} and ${MAX_FILE_DOWNLOAD_TIMEOUT_SEC}`
+    }
+  }
+  if (num < MIN_FILE_DOWNLOAD_TIMEOUT_SEC || num > MAX_FILE_DOWNLOAD_TIMEOUT_SEC) {
+    return {
+      ok: false,
+      error: `fileDownloadTimeoutSec must be between ${MIN_FILE_DOWNLOAD_TIMEOUT_SEC} and ${MAX_FILE_DOWNLOAD_TIMEOUT_SEC} seconds (got ${num})`
+    }
+  }
+  return { ok: true, value: num === 0 ? 0 : num }
+}
+
+export function validateFileContextTimeoutSec(
+  value: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num)) {
+    return {
+      ok: false,
+      error: `fileContextTimeoutSec must be an integer between ${MIN_FILE_CONTEXT_TIMEOUT_SEC} and ${MAX_FILE_CONTEXT_TIMEOUT_SEC}`
+    }
+  }
+  if (num < MIN_FILE_CONTEXT_TIMEOUT_SEC || num > MAX_FILE_CONTEXT_TIMEOUT_SEC) {
+    return {
+      ok: false,
+      error: `fileContextTimeoutSec must be between ${MIN_FILE_CONTEXT_TIMEOUT_SEC} and ${MAX_FILE_CONTEXT_TIMEOUT_SEC} seconds (got ${num})`
+    }
+  }
+  return { ok: true, value: num === 0 ? 0 : num }
 }
 
 /**
@@ -194,6 +242,10 @@ export interface BridgeSettings {
   fileDownloadDir: string
   /** Per-file download ceiling in MiB (1..100, default 20). */
   fileMaxSizeMb: number
+  /** Single-file download timeout in seconds (-1..3600, default 120; 0 or -1 disables timeout). */
+  fileDownloadTimeoutSec: number
+  /** Overall context + attachment download timeout in seconds (-1..3600, default 180; 0 or -1 disables timeout). */
+  fileContextTimeoutSec: number
   /** Days to keep downloaded files before automatic cleanup (0..365, 0 disables cleanup). */
   fileRetentionDays: number
 }
@@ -419,6 +471,8 @@ export interface BridgeSnapshot {
   fileDownloadEnabled: boolean
   fileDownloadDir: string
   fileMaxSizeMb: number
+  fileDownloadTimeoutSec: number
+  fileContextTimeoutSec: number
   fileRetentionDays: number
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]

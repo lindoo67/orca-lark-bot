@@ -19,10 +19,16 @@ import {
 import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
+  DEFAULT_FILE_CONTEXT_TIMEOUT_SEC,
+  DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,
   DEFAULT_FILE_MAX_SIZE_MB,
   DEFAULT_FILE_RETENTION_DAYS,
+  MAX_FILE_CONTEXT_TIMEOUT_SEC,
+  MAX_FILE_DOWNLOAD_TIMEOUT_SEC,
   MAX_FILE_MAX_SIZE_MB,
   MAX_FILE_RETENTION_DAYS,
+  MIN_FILE_CONTEXT_TIMEOUT_SEC,
+  MIN_FILE_DOWNLOAD_TIMEOUT_SEC,
   MIN_FILE_MAX_SIZE_MB,
   MIN_FILE_RETENTION_DAYS,
   validateFileDownloadDir
@@ -42,9 +48,9 @@ export const DOWNLOAD_FILE_MODE = 0o444
 const TMP_NAME_PREFIX = 'lark-tmp-'
 export const PART_SUFFIX = '.part'
 export const MAX_FILES_PER_REQUEST = 10
-export const FILE_DOWNLOAD_TIMEOUT_MS = 15_000
+export const FILE_DOWNLOAD_TIMEOUT_MS = DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC * 1000
 /** Overall context + attachment budget when file downloading is enabled. */
-export const FILE_CONTEXT_TIMEOUT_MS = 20_000
+export const FILE_CONTEXT_TIMEOUT_MS = DEFAULT_FILE_CONTEXT_TIMEOUT_SEC * 1000
 const STALE_PART_MAX_AGE_MS = 60 * 60 * 1000
 const CLEANUP_THROTTLE_MS = 60 * 60 * 1000
 const MAX_SAFE_NAME_UTF8_BYTES = 140
@@ -111,6 +117,25 @@ export interface FileDownloadConfig {
   downloadDir: string
   maxSizeMb: number
   retentionDays: number
+  /** Single-file download timeout in ms, or `null` when unlimited (`0` or `-1`). */
+  downloadTimeoutMs: number | null
+  /** Overall context + attachment download timeout in ms, or `null` when unlimited (`0` or `-1`). */
+  contextTimeoutMs: number | null
+}
+
+/**
+ * Normalizes an optional millisecond timeout budget:
+ * - `undefined`: returns `defaultMs`
+ * - `null`, non-finite, or `<= 0` (e.g. `0`, `-1`, `-1000`): returns `null` (unlimited — no timer)
+ * - finite `> 0`: returns `timeoutMs`
+ */
+export function resolveTimeoutMs(
+  timeoutMs: number | null | undefined,
+  defaultMs: number
+): number | null {
+  if (timeoutMs === undefined) return defaultMs
+  if (timeoutMs === null || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null
+  return timeoutMs
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -625,16 +650,28 @@ export async function fetchFeishuMessageResource(options: {
   getToken: (signal: AbortSignal) => Promise<string>
   fetchImpl: typeof fetch
   params: LarkResourceDownloadParams
-  timeoutMs?: number
+  /**
+   * Per-resource download timeout in ms.
+   * Positive (> 0): aborts after `timeoutMs` ms.
+   * `0`, negative (`-1`), or `null`: disables timeout completely without falling back to `FEISHU_RESOURCE_TIMEOUT_MS`.
+   * `undefined`: uses `params.timeoutMs` if provided, otherwise `FEISHU_RESOURCE_TIMEOUT_MS`.
+   */
+  timeoutMs?: number | null
 }): Promise<LarkResourceStream> {
   const { domain, getToken, fetchImpl, params } = options
-  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? FEISHU_RESOURCE_TIMEOUT_MS)
-  const combined = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal
-  combined.throwIfAborted()
+  const rawTimeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : params.timeoutMs
+  const effectiveTimeoutMs = resolveTimeoutMs(rawTimeoutMs, FEISHU_RESOURCE_TIMEOUT_MS)
+  const timeoutSignal =
+    effectiveTimeoutMs !== null ? AbortSignal.timeout(effectiveTimeoutMs) : undefined
+  const combined =
+    params.signal && timeoutSignal
+      ? AbortSignal.any([params.signal, timeoutSignal])
+      : (params.signal ?? timeoutSignal)
+  combined?.throwIfAborted()
 
   const streamAbort = new AbortController()
-  const onParentAbort = (): void => streamAbort.abort(combined.reason)
-  combined.addEventListener('abort', onParentAbort, { once: true })
+  const onParentAbort = (): void => streamAbort.abort(combined?.reason)
+  combined?.addEventListener('abort', onParentAbort, { once: true })
 
   try {
     const token = await getToken(streamAbort.signal)
@@ -659,7 +696,7 @@ export async function fetchFeishuMessageResource(options: {
 
     if (!res.ok) {
       const errBody = await readBoundedText(res, 8192)
-      combined.removeEventListener('abort', onParentAbort)
+      combined?.removeEventListener('abort', onParentAbort)
       const parsed = tryParseErrorJson(errBody)
       throw new FeishuResourceError(
         `Feishu resource GET failed (HTTP ${res.status}${
@@ -676,12 +713,12 @@ export async function fetchFeishuMessageResource(options: {
     ) {
       await res.body?.cancel().catch(() => undefined)
       streamAbort.abort()
-      combined.removeEventListener('abort', onParentAbort)
+      combined?.removeEventListener('abort', onParentAbort)
       throw new ResourceTooLargeError(params.maxBytes, contentLength)
     }
 
     if (!res.body) {
-      combined.removeEventListener('abort', onParentAbort)
+      combined?.removeEventListener('abort', onParentAbort)
       return {
         body: new ReadableStream<Uint8Array>({
           start(ctrl) {
@@ -717,7 +754,7 @@ export async function fetchFeishuMessageResource(options: {
         const fullText = textDecoder.decode(Buffer.concat(peeked))
         const parsed = tryParseErrorJson(fullText)
         if (typeof parsed.code === 'number' && parsed.code !== 0) {
-          combined.removeEventListener('abort', onParentAbort)
+          combined?.removeEventListener('abort', onParentAbort)
           throw new FeishuResourceError(
             `Feishu resource GET failed (code=${parsed.code}): ${parsed.msg ?? 'unknown'}`,
             { httpStatus: res.status, feishuCode: parsed.code }
@@ -726,7 +763,7 @@ export async function fetchFeishuMessageResource(options: {
       }
       return {
         body: wrapReaderAsStream(reader, peeked, () => {
-          combined.removeEventListener('abort', onParentAbort)
+          combined?.removeEventListener('abort', onParentAbort)
           streamAbort.abort()
         }),
         contentLength,
@@ -738,7 +775,7 @@ export async function fetchFeishuMessageResource(options: {
     const reader = res.body.getReader()
     return {
       body: wrapReaderAsStream(reader, [], () => {
-        combined.removeEventListener('abort', onParentAbort)
+        combined?.removeEventListener('abort', onParentAbort)
         streamAbort.abort()
       }),
       contentLength,
@@ -746,7 +783,7 @@ export async function fetchFeishuMessageResource(options: {
       contentDisposition
     }
   } catch (err) {
-    combined.removeEventListener('abort', onParentAbort)
+    combined?.removeEventListener('abort', onParentAbort)
     streamAbort.abort()
     throw err
   }
@@ -994,6 +1031,13 @@ export async function downloadAndSaveResource(options: {
   resource: ExtractedMessageResource
   downloadDir: string
   maxBytes: number
+  /**
+   * Per-file download timeout in ms.
+   * Positive (> 0): aborts after `timeoutMs` ms.
+   * `0`, negative (`-1`), or `null`: disables per-file timeout completely (still honors `options.signal`).
+   * `undefined`: defaults to `FILE_DOWNLOAD_TIMEOUT_MS`.
+   */
+  timeoutMs?: number | null
   targetBot?: string
   conversationKey?: string
   nowMs?: number
@@ -1012,8 +1056,13 @@ export async function downloadAndSaveResource(options: {
     }
   }
 
-  const perFileTimeout = AbortSignal.timeout(FILE_DOWNLOAD_TIMEOUT_MS)
-  const signal = options.signal ? AbortSignal.any([options.signal, perFileTimeout]) : perFileTimeout
+  const effectiveTimeoutMs = resolveTimeoutMs(options.timeoutMs, FILE_DOWNLOAD_TIMEOUT_MS)
+  const perFileTimeout =
+    effectiveTimeoutMs !== null ? AbortSignal.timeout(effectiveTimeoutMs) : undefined
+  const signal =
+    options.signal && perFileTimeout
+      ? AbortSignal.any([options.signal, perFileTimeout])
+      : (options.signal ?? perFileTimeout)
 
   const trackedActive: string[] = []
   let dirs: VerifiedDownloadDirs | undefined
@@ -1021,7 +1070,7 @@ export async function downloadAndSaveResource(options: {
   let handle: FileHandle | undefined
   let succeeded = false
   try {
-    signal.throwIfAborted()
+    signal?.throwIfAborted()
     // Validate downloadDir before making network calls so bad config fails fast.
     resolveDownloadDir(options.downloadDir)
     const safeBotName = sanitizeBotDirName(options.targetBot)
@@ -1032,6 +1081,7 @@ export async function downloadAndSaveResource(options: {
       fileKey: resource.fileKey,
       type: resource.type,
       maxBytes,
+      timeoutMs: effectiveTimeoutMs ?? 0,
       signal
     })
 
@@ -1058,7 +1108,7 @@ export async function downloadAndSaveResource(options: {
     let firstChunk: Uint8Array | undefined
     try {
       for (;;) {
-        signal.throwIfAborted()
+        signal?.throwIfAborted()
         const { done, value } = await reader.read()
         if (done) break
         if (!value || value.byteLength === 0) continue
@@ -1312,6 +1362,8 @@ export function normalizeFileDownloadConfig(raw: {
   fileDownloadEnabled?: boolean
   fileDownloadDir?: string
   fileMaxSizeMb?: number
+  fileDownloadTimeoutSec?: number
+  fileContextTimeoutSec?: number
   fileRetentionDays?: number
 }): FileDownloadConfig {
   const maxMb =
@@ -1325,12 +1377,28 @@ export function normalizeFileDownloadConfig(raw: {
           Math.max(MIN_FILE_RETENTION_DAYS, Math.round(raw.fileRetentionDays))
         )
       : DEFAULT_FILE_RETENTION_DAYS
+  const downloadTimeoutSec =
+    typeof raw.fileDownloadTimeoutSec === 'number' && Number.isFinite(raw.fileDownloadTimeoutSec)
+      ? Math.min(
+          MAX_FILE_DOWNLOAD_TIMEOUT_SEC,
+          Math.max(MIN_FILE_DOWNLOAD_TIMEOUT_SEC, Math.round(raw.fileDownloadTimeoutSec))
+        )
+      : DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC
+  const contextTimeoutSec =
+    typeof raw.fileContextTimeoutSec === 'number' && Number.isFinite(raw.fileContextTimeoutSec)
+      ? Math.min(
+          MAX_FILE_CONTEXT_TIMEOUT_SEC,
+          Math.max(MIN_FILE_CONTEXT_TIMEOUT_SEC, Math.round(raw.fileContextTimeoutSec))
+        )
+      : DEFAULT_FILE_CONTEXT_TIMEOUT_SEC
   const dirCheck = validateFileDownloadDir(raw.fileDownloadDir ?? '')
   return {
     enabled: raw.fileDownloadEnabled !== false,
     downloadDir: dirCheck.ok ? dirCheck.value : '',
     maxSizeMb: maxMb,
-    retentionDays: retention
+    retentionDays: retention === 0 ? 0 : retention,
+    downloadTimeoutMs: downloadTimeoutSec <= 0 ? null : downloadTimeoutSec * 1000,
+    contextTimeoutMs: contextTimeoutSec <= 0 ? null : contextTimeoutSec * 1000
   }
 }
 
@@ -1414,6 +1482,7 @@ export function createRequestResourceDownloader(options: {
             resource: res,
             downloadDir: config.downloadDir,
             maxBytes,
+            timeoutMs: config.downloadTimeoutMs,
             targetBot,
             conversationKey,
             nowMs,

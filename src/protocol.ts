@@ -18,6 +18,8 @@ export type SettingsPatch = Partial<
     | 'fileDownloadEnabled'
     | 'fileDownloadDir'
     | 'fileMaxSizeMb'
+    | 'fileDownloadTimeoutSec'
+    | 'fileContextTimeoutSec'
     | 'fileRetentionDays'
   >
 >
@@ -49,8 +51,9 @@ declare module 'orca' {
      * Updates basic bridge settings from the sidebar panel.
      * `requestTimeoutSec` must be an integer in 5..3600, `groupReplyMode` one of `in-place` | `owner-dm`,
      * `allowGroupPrefixWithoutMention` and `fileDownloadEnabled` booleans, `fileDownloadDir` empty or an
-     * absolute path without `..`, `fileMaxSizeMb` in 1..100, `fileRetentionDays` in 0..365; anything else
-     * is rejected without persisting.
+     * absolute path without `..`, `fileMaxSizeMb` in 1..100, `fileDownloadTimeoutSec` and
+     * `fileContextTimeoutSec` in -1..3600 (0 or -1 = unlimited), `fileRetentionDays` in 0..365;
+     * anything else is rejected without persisting.
      */
     'bridge.updateSettings': {
       input: SettingsPatch

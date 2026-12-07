@@ -443,7 +443,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       domain: this.domain.replace(/\/+$/, ''),
       getToken: (signal) => this.getTenantToken(signal),
       fetchImpl: this.fetchImpl,
-      params
+      params,
+      timeoutMs: params.timeoutMs
     })
   }
 }

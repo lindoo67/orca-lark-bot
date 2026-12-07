@@ -1,7 +1,7 @@
 // Best-effort cross-chat context for a Bot prompt: expands `merge_forward` chat history and the
 // quoted parent message (`parent_id`) via `GET /open-apis/im/v1/messages/:message_id`.
 // Every failure degrades to a short note; dispatch to the Bot is never blocked.
-import { extractMessageResources, type RequestResourceDownloader } from './file-download'
+import { extractMessageResources, resolveTimeoutMs, type RequestResourceDownloader } from './file-download'
 import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
 import type { LarkIncomingMessage, LarkMessageItem, LarkTransport } from './types'
 
@@ -272,7 +272,15 @@ export async function buildMessageContext(params: {
   msg: LarkIncomingMessage
   ownerOpenId?: string
   downloader?: RequestResourceDownloader
-  timeoutMs?: number
+  /**
+   * Overall budget in ms for gathering direct attachments + quoted + forwarded context.
+   * Positive (> 0): aborts remaining lookups/downloads after `timeoutMs` ms.
+   * `0`, negative (`-1`), or `null`: disables the overall context timeout completely.
+   * `undefined`: defaults to `CONTEXT_LIMITS.timeoutMs`.
+   */
+  timeoutMs?: number | null
+  /** Optional external cancellation signal (e.g. engine shutdown); honored even when `timeoutMs` is unlimited. */
+  signal?: AbortSignal
   log?: (msg: string) => void
 }): Promise<MessageContext> {
   const { transport, msg, downloader, log } = params
@@ -282,14 +290,23 @@ export async function buildMessageContext(params: {
     Boolean(downloader) && extractMessageResources(msg.messageType, msg.rawContent).length > 0
   if (!wantQuoted && !wantForwarded && !wantDirect) return {}
 
+  const effectiveTimeoutMs = resolveTimeoutMs(params.timeoutMs, CONTEXT_LIMITS.timeoutMs)
   const controller = new AbortController()
+  const onExternalAbort = (): void => controller.abort(params.signal?.reason)
+  if (params.signal) {
+    if (params.signal.aborted) {
+      controller.abort(params.signal.reason)
+    } else {
+      params.signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
   const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal, downloader)
   const result: MessageContext = {}
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
   // Sequential so anonymous `User N` labels and per-request download caps stay deterministic.
   const work = (async () => {
-    if (wantDirect && downloader) {
+    if (wantDirect && downloader && !controller.signal.aborted) {
       try {
         result.directAttachments = await downloader.resolveMessageAttachments(
           msg.messageId,
@@ -323,18 +340,30 @@ export async function buildMessageContext(params: {
     }
   })()
 
+  let timedOut = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  const timedOut = await Promise.race([
-    work.then(() => false),
-    new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(true), params.timeoutMs ?? CONTEXT_LIMITS.timeoutMs)
-    })
-  ])
-  clearTimeout(timer)
+  try {
+    if (effectiveTimeoutMs !== null) {
+      timedOut = await Promise.race([
+        work.then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), effectiveTimeoutMs)
+        })
+      ])
+    } else {
+      await work
+    }
+  } finally {
+    clearTimeout(timer)
+    params.signal?.removeEventListener('abort', onExternalAbort)
+  }
+
   let ctx: MessageContext
-  if (timedOut) {
-    controller.abort()
-    log?.(`message context lookup timed out for ${msg.messageId}`)
+  if (timedOut || controller.signal.aborted) {
+    if (timedOut) {
+      controller.abort()
+      log?.(`message context lookup timed out for ${msg.messageId}`)
+    }
     // Snapshot so a late-finishing lookup cannot mutate what the caller already used.
     ctx = {
       directAttachments: wantDirect

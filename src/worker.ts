@@ -27,18 +27,26 @@ import type { SettingsPatch } from './protocol'
 import { findBotRouteByName, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
+  DEFAULT_FILE_CONTEXT_TIMEOUT_SEC,
+  DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,
   DEFAULT_FILE_MAX_SIZE_MB,
   DEFAULT_FILE_RETENTION_DAYS,
   DEFAULT_REQUEST_TIMEOUT_SEC,
   isDispatchMode,
   isGroupReplyMode,
+  MAX_FILE_CONTEXT_TIMEOUT_SEC,
+  MAX_FILE_DOWNLOAD_TIMEOUT_SEC,
   MAX_FILE_MAX_SIZE_MB,
   MAX_FILE_RETENTION_DAYS,
   MAX_REQUEST_TIMEOUT_SEC,
+  MIN_FILE_CONTEXT_TIMEOUT_SEC,
+  MIN_FILE_DOWNLOAD_TIMEOUT_SEC,
   MIN_FILE_MAX_SIZE_MB,
   MIN_FILE_RETENTION_DAYS,
   MIN_REQUEST_TIMEOUT_SEC,
+  validateFileContextTimeoutSec,
   validateFileDownloadDir,
+  validateFileDownloadTimeoutSec,
   validateFileMaxSizeMb,
   validateFileRetentionDays,
   validateOrcaCliPath,
@@ -124,7 +132,12 @@ function readBoolean(map: Record<string, JsonValue>, key: string, fallback: bool
   return typeof val === 'boolean' ? val : fallback
 }
 
-function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
+function clampInt(value: number, min: number, max: number): number {
+  const clamped = Math.min(max, Math.max(min, Math.round(value)))
+  return clamped === 0 ? 0 : clamped
+}
+
+export function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
   const modeRaw = readString(raw, 'transportMode', 'auto')
   const transportMode: TransportMode =
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
@@ -153,19 +166,25 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
     fileDownloadEnabled: readBoolean(raw, 'fileDownloadEnabled', true),
     fileDownloadDir: rawDir.ok ? rawDir.value : '',
-    fileMaxSizeMb: Math.min(
-      MAX_FILE_MAX_SIZE_MB,
-      Math.max(
-        MIN_FILE_MAX_SIZE_MB,
-        Math.round(readNumber(raw, 'fileMaxSizeMb', DEFAULT_FILE_MAX_SIZE_MB))
-      )
+    fileMaxSizeMb: clampInt(
+      readNumber(raw, 'fileMaxSizeMb', DEFAULT_FILE_MAX_SIZE_MB),
+      MIN_FILE_MAX_SIZE_MB,
+      MAX_FILE_MAX_SIZE_MB
     ),
-    fileRetentionDays: Math.min(
-      MAX_FILE_RETENTION_DAYS,
-      Math.max(
-        MIN_FILE_RETENTION_DAYS,
-        Math.round(readNumber(raw, 'fileRetentionDays', DEFAULT_FILE_RETENTION_DAYS))
-      )
+    fileDownloadTimeoutSec: clampInt(
+      readNumber(raw, 'fileDownloadTimeoutSec', DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC),
+      MIN_FILE_DOWNLOAD_TIMEOUT_SEC,
+      MAX_FILE_DOWNLOAD_TIMEOUT_SEC
+    ),
+    fileContextTimeoutSec: clampInt(
+      readNumber(raw, 'fileContextTimeoutSec', DEFAULT_FILE_CONTEXT_TIMEOUT_SEC),
+      MIN_FILE_CONTEXT_TIMEOUT_SEC,
+      MAX_FILE_CONTEXT_TIMEOUT_SEC
+    ),
+    fileRetentionDays: clampInt(
+      readNumber(raw, 'fileRetentionDays', DEFAULT_FILE_RETENTION_DAYS),
+      MIN_FILE_RETENTION_DAYS,
+      MAX_FILE_RETENTION_DAYS
     )
   }
 }
@@ -713,6 +732,18 @@ export class BridgeWorkerController {
       if (!checked.ok) throw new Error(checked.error)
       fileMaxSizeMb = checked.value
     }
+    let fileDownloadTimeoutSec: number | undefined
+    if (patch.fileDownloadTimeoutSec !== undefined) {
+      const checked = validateFileDownloadTimeoutSec(patch.fileDownloadTimeoutSec)
+      if (!checked.ok) throw new Error(checked.error)
+      fileDownloadTimeoutSec = checked.value
+    }
+    let fileContextTimeoutSec: number | undefined
+    if (patch.fileContextTimeoutSec !== undefined) {
+      const checked = validateFileContextTimeoutSec(patch.fileContextTimeoutSec)
+      if (!checked.ok) throw new Error(checked.error)
+      fileContextTimeoutSec = checked.value
+    }
     let fileRetentionDays: number | undefined
     if (patch.fileRetentionDays !== undefined) {
       const checked = validateFileRetentionDays(patch.fileRetentionDays)
@@ -750,6 +781,12 @@ export class BridgeWorkerController {
       }
       if (fileMaxSizeMb !== undefined) {
         await this.orca.settings.set('fileMaxSizeMb', fileMaxSizeMb)
+      }
+      if (fileDownloadTimeoutSec !== undefined) {
+        await this.orca.settings.set('fileDownloadTimeoutSec', fileDownloadTimeoutSec)
+      }
+      if (fileContextTimeoutSec !== undefined) {
+        await this.orca.settings.set('fileContextTimeoutSec', fileContextTimeoutSec)
       }
       if (fileRetentionDays !== undefined) {
         await this.orca.settings.set('fileRetentionDays', fileRetentionDays)

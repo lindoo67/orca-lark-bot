@@ -41,7 +41,9 @@ import {
   DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY,
   isDispatchMode,
   isGroupReplyMode,
+  validateFileContextTimeoutSec,
   validateFileDownloadDir,
+  validateFileDownloadTimeoutSec,
   validateFileMaxSizeMb,
   validateFileRetentionDays,
   validateOrcaCliPath,
@@ -69,6 +71,10 @@ const timeoutDraftAtom = atom('timeoutDraft', '')
 const fileDownloadDirDraftAtom = atom('fileDownloadDirDraft', '')
 const fileDownloadDirTouchedAtom = atom<boolean>(false)
 const fileMaxSizeDraftAtom = atom('fileMaxSizeDraft', '')
+const fileDownloadTimeoutDraftAtom = atom('fileDownloadTimeoutDraft', '')
+const fileDownloadTimeoutTouchedAtom = atom<boolean>(false)
+const fileContextTimeoutDraftAtom = atom('fileContextTimeoutDraft', '')
+const fileContextTimeoutTouchedAtom = atom<boolean>(false)
 const fileRetentionDraftAtom = atom('fileRetentionDraft', '')
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
@@ -92,6 +98,12 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(fileMaxSizeDraftAtom) && snap.fileMaxSizeMb !== undefined) {
     set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+  }
+  if (!read(fileDownloadTimeoutTouchedAtom) && snap.fileDownloadTimeoutSec !== undefined) {
+    set(fileDownloadTimeoutDraftAtom, String(snap.fileDownloadTimeoutSec))
+  }
+  if (!read(fileContextTimeoutTouchedAtom) && snap.fileContextTimeoutSec !== undefined) {
+    set(fileContextTimeoutDraftAtom, String(snap.fileContextTimeoutSec))
   }
   if (!read(fileRetentionDraftAtom) && snap.fileRetentionDays !== undefined) {
     set(fileRetentionDraftAtom, String(snap.fileRetentionDays))
@@ -244,15 +256,45 @@ async function handleSaveFileConfig(): Promise<void> {
     }
     fileRetentionDays = retChecked.value
   }
+  let fileDownloadTimeoutSec: number | undefined
+  if (read(fileDownloadTimeoutTouchedAtom)) {
+    const dlTimeoutChecked = validateFileDownloadTimeoutSec(read(fileDownloadTimeoutDraftAtom))
+    if (!dlTimeoutChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: '单文件下载超时需为 -1–3600 之间的整数秒（默认 120 秒，填 0 或 -1 表示不限制单文件下载时间）。'
+      })
+      return
+    }
+    fileDownloadTimeoutSec = dlTimeoutChecked.value
+  }
+  let fileContextTimeoutSec: number | undefined
+  if (read(fileContextTimeoutTouchedAtom)) {
+    const ctxTimeoutChecked = validateFileContextTimeoutSec(read(fileContextTimeoutDraftAtom))
+    if (!ctxTimeoutChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: '整批上下文下载总超时需为 -1–3600 之间的整数秒（默认 180 秒，填 0 或 -1 表示不限制总下载时间）。'
+      })
+      return
+    }
+    fileContextTimeoutSec = ctxTimeoutChecked.value
+  }
   await runAction('saveFileConfig', async () => {
     const patch: SettingsPatch = { fileDownloadDir: dirChecked.value }
     if (fileMaxSizeMb !== undefined) patch.fileMaxSizeMb = fileMaxSizeMb
+    if (fileDownloadTimeoutSec !== undefined) patch.fileDownloadTimeoutSec = fileDownloadTimeoutSec
+    if (fileContextTimeoutSec !== undefined) patch.fileContextTimeoutSec = fileContextTimeoutSec
     if (fileRetentionDays !== undefined) patch.fileRetentionDays = fileRetentionDays
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
     set(fileDownloadDirTouchedAtom, false)
+    set(fileDownloadTimeoutTouchedAtom, false)
+    set(fileContextTimeoutTouchedAtom, false)
     set(fileDownloadDirDraftAtom, snap.fileDownloadDir)
     set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+    set(fileDownloadTimeoutDraftAtom, String(snap.fileDownloadTimeoutSec))
+    set(fileContextTimeoutDraftAtom, String(snap.fileContextTimeoutSec))
     set(fileRetentionDraftAtom, String(snap.fileRetentionDays))
     set(noticeAtom, { tone: 'success', text: '附件下载与清理配置已保存。' })
   })
@@ -668,6 +710,8 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
 export function setup(ctx: PanelContext): void {
   set(orcaCliPathTouchedAtom, false)
   set(fileDownloadDirTouchedAtom, false)
+  set(fileDownloadTimeoutTouchedAtom, false)
+  set(fileContextTimeoutTouchedAtom, false)
   ctx.subscriptions.push(
     plugin.on('bridge.snapshot', (snap) => {
       set(snapshotAtom, snap)
@@ -916,13 +960,31 @@ export default function LarkBotPanel() {
             onChange={(val) => set(fileMaxSizeDraftAtom, val)}
           />
           <Input
+            label="Single File Timeout (s)"
+            placeholder="120（0 或 -1 表示不限时）"
+            value={read(fileDownloadTimeoutDraftAtom)}
+            onChange={(val) => {
+              set(fileDownloadTimeoutTouchedAtom, true)
+              set(fileDownloadTimeoutDraftAtom, val)
+            }}
+          />
+          <Input
+            label="Context Download Timeout (s)"
+            placeholder="180（0 或 -1 表示不限时）"
+            value={read(fileContextTimeoutDraftAtom)}
+            onChange={(val) => {
+              set(fileContextTimeoutTouchedAtom, true)
+              set(fileContextTimeoutDraftAtom, val)
+            }}
+          />
+          <Input
             label="File Retention (days)"
             placeholder="7"
             value={read(fileRetentionDraftAtom)}
             onChange={(val) => set(fileRetentionDraftAtom, val)}
           />
           <Text size="xs" muted>
-            附件按 Bot / 会话分层隔离，保留原文件名（同会话重名自动加序号后缀）并设为 0444 只读权限；保留天数填 0 关闭自动清理（清理仅作用于插件受管的 lark-* 目录与文件）。
+            附件按 Bot / 会话分层隔离，保留原文件名（同会话重名自动加序号后缀）并设为 0444 只读权限；单文件与上下文下载超时填 0 或 -1 表示不限制时间；保留天数填 0 关闭自动清理（清理仅作用于插件受管的 lark-* 目录与文件）。
           </Text>
           <Row gap="xs">
             <Button

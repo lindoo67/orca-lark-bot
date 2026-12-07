@@ -28,6 +28,8 @@ const SETTINGS: BridgeSettings = {
   fileDownloadEnabled: true,
   fileDownloadDir: '',
   fileMaxSizeMb: 20,
+  fileDownloadTimeoutSec: 120,
+  fileContextTimeoutSec: 180,
   fileRetentionDays: 7
 }
 

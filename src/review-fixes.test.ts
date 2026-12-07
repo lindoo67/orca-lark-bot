@@ -46,6 +46,8 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     fileDownloadEnabled: true,
     fileDownloadDir: '',
     fileMaxSizeMb: 20,
+    fileDownloadTimeoutSec: 120,
+    fileContextTimeoutSec: 180,
     fileRetentionDays: 7,
     ...overrides
   }

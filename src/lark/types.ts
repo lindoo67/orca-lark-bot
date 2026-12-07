@@ -1,4 +1,8 @@
-import type { ConnectionState, FeishuChatType } from '../types'
+import {
+  DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,
+  type ConnectionState,
+  type FeishuChatType
+} from '../types'
 
 export interface LarkMention {
   key: string
@@ -75,7 +79,7 @@ export function fallbackReplyUuid(uuid: string | undefined): string | undefined 
 /** Default deadline for one Feishu HTTP operation (auth, send, patch, lookup, bot info). */
 export const FEISHU_HTTP_TIMEOUT_MS = 10_000
 /** Default deadline for binary resource streaming downloads (`im/v1/messages/:id/resources/:key`). */
-export const FEISHU_RESOURCE_TIMEOUT_MS = 30_000
+export const FEISHU_RESOURCE_TIMEOUT_MS = DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC * 1000
 /** Tighter budget for the startup identity lookup (`bot/v3/info`) on both adapters. */
 export const BOT_INFO_TIMEOUT_MS = 5_000
 
@@ -87,6 +91,13 @@ export interface LarkResourceDownloadParams {
   type: LarkResourceType
   /** Optional byte limit checked up front against Content-Length before streaming. */
   maxBytes?: number
+  /**
+   * Per-resource download timeout in ms.
+   * Positive (> 0): timeout after `timeoutMs` ms.
+   * `0`, negative (`-1`), or `null`: unlimited (disables `AbortSignal.timeout`).
+   * `undefined`: defaults to `FEISHU_RESOURCE_TIMEOUT_MS`.
+   */
+  timeoutMs?: number | null
   signal?: AbortSignal
 }
 

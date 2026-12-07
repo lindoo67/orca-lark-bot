@@ -653,7 +653,8 @@ export class FeishuDirectTransport implements LarkTransport {
       domain: this.domain,
       getToken: (signal) => this.getTenantAccessToken(signal),
       fetchImpl: this.fetchImpl,
-      params
+      params,
+      timeoutMs: params.timeoutMs
     })
   }
 }

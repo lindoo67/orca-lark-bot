@@ -122,6 +122,8 @@ export class BridgeEngine {
   private readonly preparingRequestIds = new Set<string>()
   /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
   private readonly lateDeliveries = new Set<string>()
+  /** Cancelled on `dispose()` so any in-flight context/attachment download aborts cleanly on shutdown. */
+  private readonly disposeController = new AbortController()
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -155,6 +157,7 @@ export class BridgeEngine {
   }
 
   dispose(): void {
+    this.disposeController.abort()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
@@ -258,6 +261,8 @@ export class BridgeEngine {
       fileDownloadEnabled: settings.fileDownloadEnabled,
       fileDownloadDir: settings.fileDownloadDir,
       fileMaxSizeMb: settings.fileMaxSizeMb,
+      fileDownloadTimeoutSec: settings.fileDownloadTimeoutSec,
+      fileContextTimeoutSec: settings.fileContextTimeoutSec,
       fileRetentionDays: settings.fileRetentionDays,
       ownerPairing: {
         ...owner,
@@ -504,6 +509,11 @@ export class BridgeEngine {
   ): { record: BridgeRequestRecord; conv: ReturnType<typeof buildConversationKey>; timeoutMs: number } {
     const targetBot = decision.targetBot
     const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
+    const dlConfig = normalizeFileDownloadConfig(settings)
+    const provisionalContextBudgetMs = dlConfig.enabled
+      ? (dlConfig.contextTimeoutMs ??
+          Math.max(FILE_CONTEXT_TIMEOUT_MS, dlConfig.downloadTimeoutMs ?? FILE_CONTEXT_TIMEOUT_MS))
+      : CONTEXT_LIMITS.timeoutMs
     const conv = buildConversationKey({
       domain: settings.domain,
       appId: settings.appId,
@@ -538,10 +548,7 @@ export class BridgeEngine {
       updatedAt: currentNow,
       // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
       // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
-      deadlineAt:
-        currentNow +
-        (settings.fileDownloadEnabled ? FILE_CONTEXT_TIMEOUT_MS : CONTEXT_LIMITS.timeoutMs) +
-        timeoutMs
+      deadlineAt: currentNow + provisionalContextBudgetMs + timeoutMs
     }
     return { record, conv, timeoutMs }
   }
@@ -613,7 +620,8 @@ export class BridgeEngine {
         msg,
         ownerOpenId: this.store.getOwnerState().ownerOpenId,
         downloader,
-        timeoutMs: downloader ? FILE_CONTEXT_TIMEOUT_MS : CONTEXT_LIMITS.timeoutMs,
+        timeoutMs: downloader ? dlConfig.contextTimeoutMs : CONTEXT_LIMITS.timeoutMs,
+        signal: this.disposeController.signal,
         log: this.log
       })
       promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
