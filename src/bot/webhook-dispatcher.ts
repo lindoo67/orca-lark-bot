@@ -21,6 +21,8 @@ export interface BotDispatchOptions {
   webhookUrl?: string
   /** Additional conversation_keys belonging to the same Feishu thread (e.g. root/thread aliases of a new root message). */
   sessionAliasKeys?: string[]
+  /** When true (e.g. `/new <prompt>`), clears any cached Orca Chat mapping and forces `--chat new`. */
+  forceNewSession?: boolean
 }
 
 export interface BotDispatchResult {
@@ -36,6 +38,8 @@ export interface BotDispatchResult {
 
 export interface BotDispatcher {
   dispatch(payload: BotDispatchPayload, options?: BotDispatchOptions): Promise<BotDispatchResult>
+  /** Optional hook to clear cached per-conversation session state serialized with in-flight dispatches. */
+  resetSession?(conversationKey: string): Promise<void>
 }
 
 export const DEFAULT_WEBHOOK_RETRY_DELAYS_MS = [0, 600, 1800] as const

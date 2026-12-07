@@ -1,8 +1,10 @@
 import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
+import { isReservedBotRouteName } from './routes'
 import type {
   BotRouteEntry,
   ConversationBinding,
+  DispatchMode,
   FeishuChatType,
   OwnerPairingState,
   PendingPairingCode
@@ -109,7 +111,7 @@ export function extractBotRouteCommand(
   for (const route of routes) {
     const name = route.name.trim()
     const targetBot = route.targetBot?.trim() || name
-    if (name) {
+    if (name && !isReservedBotRouteName(name)) {
       candidates.push({
         trigger: name,
         triggerLower: name.toLowerCase(),
@@ -118,7 +120,7 @@ export function extractBotRouteCommand(
         isExplicitName: true
       })
     }
-    if (targetBot && targetBot.toLowerCase() !== name.toLowerCase()) {
+    if (targetBot && !isReservedBotRouteName(targetBot) && targetBot.toLowerCase() !== name.toLowerCase()) {
       candidates.push({
         trigger: targetBot,
         triggerLower: targetBot.toLowerCase(),
@@ -152,6 +154,95 @@ export function extractBotRouteCommand(
   }
 
   return { matched: false, prompt: clean }
+}
+
+export type NewCommandMatchResult =
+  | { matched: true; prompt: string }
+  | { matched: false; prompt: string }
+
+/**
+ * Matches `/new` command prefix (case-insensitive), requiring end-of-message, whitespace, or
+ * colon (`:` / `：`) immediately after `/new` so `/new2` or `/newbie` never false-matches.
+ */
+export function extractNewCommand(
+  text: string,
+  options: { stripMentions?: boolean } = {}
+): NewCommandMatchResult {
+  const clean = options.stripMentions === false ? text.trim() : stripLeadingMentions(text)
+  if (!/^\/new(?=$|[\s:：])/i.test(clean)) {
+    return { matched: false, prompt: clean }
+  }
+  const rest = clean.slice(4)
+  const prompt = rest.replace(/^(?:[:：]\s*|\s+)/, '').trim()
+  return { matched: true, prompt }
+}
+
+export function buildSessionResetReplyText(targetBot: string, dispatchMode?: DispatchMode): string {
+  if (dispatchMode === 'webhook') {
+    return `当前为 webhook 派发模式，每次请求默认都会开启全新的 Orca 会话，无需手动重置（目标 Bot：${targetBot}）。`
+  }
+  return `已重置与 ${targetBot} 的 Orca 会话，下一条消息将开启全新会话。`
+}
+
+interface ResolvedRouteAndCommand {
+  routeMatched: boolean
+  isNewSession: boolean
+  selectedRoute: BotRouteEntry
+  targetBot: string
+  matchedTrigger?: string
+  promptText: string
+}
+
+function resolveCommandAndRoute(
+  text: string,
+  routes: readonly BotRouteEntry[],
+  defaultRoute: BotRouteEntry,
+  options: { stripMentions: boolean }
+): ResolvedRouteAndCommand {
+  const defaultTargetBot = defaultRoute.targetBot?.trim() || defaultRoute.name
+  const routeMatch = extractBotRouteCommand(text, routes, { stripMentions: options.stripMentions })
+  if (routeMatch.matched) {
+    const subNew = extractNewCommand(routeMatch.prompt, { stripMentions: false })
+    return {
+      routeMatched: true,
+      isNewSession: subNew.matched,
+      selectedRoute: routeMatch.route,
+      targetBot: routeMatch.targetBot,
+      matchedTrigger: routeMatch.matchedTrigger,
+      promptText: subNew.matched ? subNew.prompt : routeMatch.prompt
+    }
+  }
+
+  const newMatch = extractNewCommand(text, { stripMentions: options.stripMentions })
+  if (newMatch.matched) {
+    const subRoute = extractBotRouteCommand(newMatch.prompt, routes, { stripMentions: false })
+    if (subRoute.matched) {
+      return {
+        routeMatched: true,
+        isNewSession: true,
+        selectedRoute: subRoute.route,
+        targetBot: subRoute.targetBot,
+        matchedTrigger: subRoute.matchedTrigger,
+        promptText: subRoute.prompt
+      }
+    }
+    return {
+      routeMatched: false,
+      isNewSession: true,
+      selectedRoute: defaultRoute,
+      targetBot: defaultTargetBot,
+      matchedTrigger: 'new',
+      promptText: newMatch.prompt
+    }
+  }
+
+  return {
+    routeMatched: false,
+    isNewSession: false,
+    selectedRoute: defaultRoute,
+    targetBot: defaultTargetBot,
+    promptText: text.trim()
+  }
 }
 
 /** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
@@ -250,6 +341,14 @@ export type GuardDecision =
       webhookUrl: string
       promptText: string
       replyInThreadPreferred: boolean
+      /** True when Owner prefixed the prompt with `/new` so the old Orca session must be cleared first. */
+      resetSession?: boolean
+    }
+  | {
+      action: 'reset_session'
+      targetBot: string
+      replyText: string
+      replyInThreadPreferred: boolean
     }
   | {
       action: 'pair_success'
@@ -286,6 +385,8 @@ export interface GuardContext {
   allowGroupPrefixWithoutMention?: boolean
   /** Currently configured Feishu App ID; a pre-bound expected Owner only counts for this app. */
   appId?: string
+  /** Current Bot dispatch mode (`orca-cli` session reuse vs `webhook` per-request run). */
+  dispatchMode?: DispatchMode
   now: number
 }
 
@@ -440,41 +541,45 @@ export function evaluateIncomingMessage(
       }
     }
 
-    // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
-    const routeMatch = extractBotRouteCommand(msg.text, routes)
-    const selectedRoute = routeMatch.matched ? routeMatch.route : defaultRoute
-    const resolvedTargetBot = routeMatch.matched
-      ? routeMatch.targetBot
-      : (defaultRoute.targetBot?.trim() || defaultRoute.name)
-    const promptText = routeMatch.matched ? routeMatch.prompt : msg.text.trim()
-    if (!promptText) {
+    // Paired Owner DM: match `/<BotName>` route and/or `/new` session reset, otherwise route to default `targetBot`.
+    const resolved = resolveCommandAndRoute(msg.text, routes, defaultRoute, { stripMentions: true })
+    if (resolved.isNewSession && !resolved.promptText) {
+      return {
+        action: 'reset_session',
+        targetBot: resolved.targetBot,
+        replyText: buildSessionResetReplyText(resolved.targetBot, ctx.dispatchMode),
+        replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+      }
+    }
+    if (!resolved.promptText) {
       return {
         action: 'reply_only',
         reason: 'empty_prompt',
-        replyText: routeMatch.matched
-          ? `请在 \`/${routeMatch.matchedTrigger}\` 后附带具体任务内容。`
+        replyText: resolved.routeMatched
+          ? `请在 \`/${resolved.matchedTrigger}\` 后附带具体任务内容。`
           : '请输入具体需求内容后再发送给 Orca Bot。'
       }
     }
     return {
       action: 'dispatch',
-      targetBot: resolvedTargetBot,
-      webhookUrl: selectedRoute.webhookUrl,
-      promptText,
-      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+      targetBot: resolved.targetBot,
+      webhookUrl: resolved.selectedRoute.webhookUrl,
+      promptText: resolved.promptText,
+      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId),
+      ...(resolved.isNewSession ? { resetSession: true } : {})
     }
   }
 
-  // Group chat: opt-in allowlist (exact `chat_id` or `*`) + (@bot | Owner prefix-only opt-in) + `/<BotName>` route prefix + owner check.
+  // Group chat: opt-in allowlist (exact `chat_id` or `*`) + (@bot | Owner prefix-only opt-in) + `/<BotName>` (or `/new`) prefix + owner check.
   if (!isGroupChatAllowed(ctx.allowedChatIds, msg.chatId)) {
     return { action: 'ignore', reason: 'group_not_allowed' }
   }
 
   const mentioned = messageMentionsBot(msg, ctx.botOpenId)
-  // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
+  // Bare-prefix routing needs the original text itself to start with `/<BotName>` or `/new`: stripping
   // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
-  const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
-  if (!routeMatch.matched) {
+  const resolved = resolveCommandAndRoute(msg.text, routes, defaultRoute, { stripMentions: mentioned })
+  if (!resolved.routeMatched && !resolved.isNewSession) {
     return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   }
   if (!mentioned) {
@@ -490,23 +595,33 @@ export function evaluateIncomingMessage(
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',
-      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${routeMatch.matchedTrigger}\` 唤醒 Orca Bot。`
+      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${resolved.matchedTrigger ?? defaultRoute.name}\` 唤醒 Orca Bot。`
     }
   }
 
-  if (!routeMatch.prompt) {
+  if (resolved.isNewSession && !resolved.promptText) {
+    return {
+      action: 'reset_session',
+      targetBot: resolved.targetBot,
+      replyText: buildSessionResetReplyText(resolved.targetBot, ctx.dispatchMode),
+      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+    }
+  }
+
+  if (!resolved.promptText) {
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.matchedTrigger}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.matchedTrigger} 帮我看下当前分支改动\`。`
+      replyText: `请在 \`/${resolved.matchedTrigger}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${resolved.matchedTrigger} 帮我看下当前分支改动\`。`
     }
   }
 
   return {
     action: 'dispatch',
-    targetBot: routeMatch.targetBot,
-    webhookUrl: routeMatch.route.webhookUrl,
-    promptText: routeMatch.prompt,
-    replyInThreadPreferred: true
+    targetBot: resolved.targetBot,
+    webhookUrl: resolved.selectedRoute.webhookUrl,
+    promptText: resolved.promptText,
+    replyInThreadPreferred: true,
+    ...(resolved.isNewSession ? { resetSession: true } : {})
   }
 }

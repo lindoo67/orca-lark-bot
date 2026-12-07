@@ -370,6 +370,7 @@ export class BridgeEngine {
         botOpenId: conn.botOpenId,
         appId: settings.appId,
         allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+        dispatchMode: settings.dispatchMode,
         now: currentNow
       })
       // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
@@ -386,6 +387,9 @@ export class BridgeEngine {
         const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow)
         this.preparingRequestIds.add(accepted.record.requestId)
         try {
+          if (decision.resetSession) {
+            await this.store.deleteChatSession(accepted.conv.conversationKey)
+          }
           await this.store.saveRequest(accepted.record)
         } catch (err) {
           this.preparingRequestIds.delete(accepted.record.requestId)
@@ -398,9 +402,29 @@ export class BridgeEngine {
         })
         return { decision, ownerState, claimed: true, accepted }
       }
-      // Claim first, owner state second: if the owner write fails the claim is rolled back, so
-      // the redelivered event applies the transition (e.g. a failed /pair attempt) exactly once.
+      // Claim first, owner state / session reset second: if the durable write fails the claim is
+      // rolled back, so the redelivered event applies the transition (e.g. a failed /pair attempt)
+      // exactly once.
       const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
+      let resetConversationKey: string | undefined
+      if (claimed && decision.action === 'reset_session') {
+        resetConversationKey = buildConversationKey({
+          domain: settings.domain,
+          appId: settings.appId,
+          targetBot: decision.targetBot,
+          chatId: msg.chatId,
+          chatType: msg.chatType,
+          threadId: msg.threadId,
+          rootId: msg.rootId,
+          messageId: msg.messageId
+        }).conversationKey
+        try {
+          await this.store.deleteChatSession(resetConversationKey)
+        } catch (err) {
+          await this.releaseClaim(msg.messageId)
+          throw err
+        }
+      }
       if (claimed && (decision.action === 'pair_success' || decision.action === 'reply_only') && decision.nextOwnerState) {
         try {
           await this.store.saveOwnerState(decision.nextOwnerState)
@@ -409,7 +433,7 @@ export class BridgeEngine {
           throw err
         }
       }
-      return { decision, ownerState, claimed }
+      return { decision, ownerState, claimed, resetConversationKey }
     })
     const { decision, ownerState } = gate
 
@@ -419,6 +443,34 @@ export class BridgeEngine {
     if (!gate.claimed) {
       this.log(`deduped duplicate Feishu message_id=${msg.messageId}`)
       return done({ handled: false, reason: 'duplicate_message' })
+    }
+
+    if (decision.action === 'reset_session') {
+      const pendingDispatcherReset = gate.resetConversationKey
+        ? this.getDispatcher().resetSession?.(gate.resetConversationKey)
+        : undefined
+      this.emitSnapshot()
+      return {
+        completion: (async (): Promise<IncomingResult> => {
+          await pendingDispatcherReset
+          const replyUuid = `reset-${msg.messageId}`.slice(0, 50)
+          const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
+          if (transport && privateTarget) {
+            const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: settings.domain })
+            await this.sendOwnerDmCard(transport, privateTarget, card, replyUuid).catch((err) => {
+              this.log(`owner DM session-reset notice failed: ${errText(err)}`)
+            })
+          } else if (transport) {
+            await transport.replyText({
+              messageId: msg.messageId,
+              text: decision.replyText,
+              replyInThread: decision.replyInThreadPreferred,
+              uuid: replyUuid
+            })
+          }
+          return { handled: true, reason: 'session_reset' }
+        })()
+      }
     }
 
     if (decision.action === 'pair_success') {
@@ -664,6 +716,19 @@ export class BridgeEngine {
           }).conversationKey
         )
       }
+    } else if (msg.chatType === 'group' && msg.threadId && msg.rootId) {
+      const settingsNow = this.getSettings()
+      sessionAliasKeys.push(
+        buildConversationKey({
+          domain: settingsNow.domain,
+          appId: settingsNow.appId,
+          targetBot,
+          chatId: msg.chatId,
+          chatType: msg.chatType,
+          rootId: msg.rootId,
+          messageId: msg.messageId
+        }).conversationKey
+      )
     }
 
     // Dispatch to Orca Bot (Orca CLI session reuse or legacy webhook.call) with opaque request_id.
@@ -681,7 +746,8 @@ export class BridgeEngine {
       },
       {
         webhookUrl: decision.webhookUrl,
-        sessionAliasKeys: sessionAliasKeys.length > 0 ? sessionAliasKeys : undefined
+        sessionAliasKeys: sessionAliasKeys.length > 0 ? sessionAliasKeys : undefined,
+        ...(decision.resetSession ? { forceNewSession: true } : {})
       }
     )
 

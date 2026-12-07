@@ -16,10 +16,18 @@ import {
   type CliCommandRequest,
   type CliCommandResult
 } from './bot/cli-dispatcher'
-import { extractBotRouteCommand } from './guard'
+import { extractBotRouteCommand, extractNewCommand } from './guard'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
-import { findBotRouteByName, resolveBotRoutes, summarizeBotRoutes, VALID_BOT_NAME_RE } from './routes'
+import {
+  findBotRouteByName,
+  isReservedBotRouteName,
+  isValidBotRouteName,
+  RESERVED_BOT_ROUTE_NAMES,
+  resolveBotRoutes,
+  summarizeBotRoutes,
+  VALID_BOT_NAME_RE
+} from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -1391,6 +1399,613 @@ test('end-to-end spaced Bot names & alias routes across DM, group @bot, real spa
       { url: 'https://hooks.orca.test/coder', targetBot: 'Coder', text: 'check pr' },
       { url: 'https://hooks.orca.test/volt', targetBot: '充电专家 Volt', text: 'webhook 模式群聊直达' }
     ])
+
+    await worker.deactivate()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('reserved command keyword "new" is protected across route configs, default targetBot, and route extraction', () => {
+  assert.ok(RESERVED_BOT_ROUTE_NAMES.has('new'))
+  for (const reserved of ['new', 'NEW', 'New', ' new ', '\tNEW\n']) {
+    assert.equal(isReservedBotRouteName(reserved), true, `expected reserved: ${JSON.stringify(reserved)}`)
+    assert.equal(isValidBotRouteName(reserved), false, `expected invalid route name: ${JSON.stringify(reserved)}`)
+  }
+  for (const allowed of ['NewBot', 'new_bot', 'new-helper', '充电专家 New', 'New 助手']) {
+    assert.equal(isReservedBotRouteName(allowed), false, `expected non-reserved: ${JSON.stringify(allowed)}`)
+    assert.equal(isValidBotRouteName(allowed), true, `expected valid route name: ${JSON.stringify(allowed)}`)
+  }
+
+  // Default targetBot = 'new' / 'NEW' falls back to 'MyBot', and botRoutes lines / bare tokens ignore 'new' (as alias or target).
+  const cliFromLines = resolveBotRoutes({
+    targetBot: 'NEW',
+    webhookUrl: '',
+    botRoutes: [
+      'new=充电专家 Volt',
+      'NEW=音频专家 Flex',
+      'Volt=new',
+      'new',
+      'Volt=充电专家 Volt',
+      '充电专家 New'
+    ].join('\n'),
+    dispatchMode: 'orca-cli'
+  })
+  assert.equal(cliFromLines.defaultRoute.name, 'MyBot')
+  assert.deepEqual(
+    cliFromLines.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['MyBot', 'MyBot'],
+      ['Volt', '充电专家 Volt'],
+      ['充电专家 New', '充电专家 New']
+    ]
+  )
+  // Also test comma-separated bare tokens on a line without `=`:
+  const cliBareTokens = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: 'Volt, new, NEW, NewBot, 充电专家 New',
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliBareTokens.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['Relay', 'Relay'],
+      ['Volt', 'Volt'],
+      ['NewBot', 'NewBot'],
+      ['充电专家 New', '充电专家 New']
+    ]
+  )
+  assert.equal(findBotRouteByName(cliBareTokens.routes, 'new'), undefined)
+  assert.equal(findBotRouteByName(cliBareTokens.routes, 'NEW'), undefined)
+  assert.equal(findBotRouteByName(cliBareTokens.routes, 'NewBot')?.targetBot, 'NewBot')
+
+  // JSON array and JSON object formats also reject 'new' as alias, bare name, or targetBot.
+  const cliJsonArr = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: JSON.stringify(['new', 'NEW', 'new=充电专家 Volt', 'Volt=NEW', 'Volt=充电专家 Volt', 'NewBot']),
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliJsonArr.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['Relay', 'Relay'],
+      ['Volt', '充电专家 Volt'],
+      ['NewBot', 'NewBot']
+    ]
+  )
+
+  const cliJsonObj = resolveBotRoutes({
+    targetBot: 'Relay',
+    webhookUrl: '',
+    botRoutes: JSON.stringify({
+      new: '充电专家 Volt',
+      NEW: '',
+      Flex: 'new',
+      Volt: '充电专家 Volt',
+      NewBot: ''
+    }),
+    dispatchMode: 'orca-cli'
+  })
+  assert.deepEqual(
+    cliJsonObj.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['Relay', 'Relay'],
+      ['Volt', '充电专家 Volt'],
+      ['NewBot', 'NewBot']
+    ]
+  )
+
+  // Webhook mode also rejects 'new' in all forms (`new=url`, `Alias=new=url`, JSON, default targetBot).
+  const webhookRoutes = resolveBotRoutes({
+    targetBot: 'new',
+    webhookUrl: 'https://hooks.orca.test/default',
+    botRoutes: [
+      'new=https://hooks.orca.test/new',
+      'NEW=充电专家 Volt=https://hooks.orca.test/volt',
+      'Volt=new=https://hooks.orca.test/bad-target',
+      'Volt=充电专家 Volt=https://hooks.orca.test/volt-ok'
+    ].join('\n'),
+    dispatchMode: 'webhook'
+  })
+  assert.equal(webhookRoutes.defaultRoute.name, 'MyBot')
+  assert.deepEqual(
+    webhookRoutes.routes.map((r) => [r.name, r.targetBot]),
+    [
+      ['MyBot', 'MyBot'],
+      ['Volt', '充电专家 Volt']
+    ]
+  )
+
+  // Defense-in-depth: even a manually constructed BotRouteEntry named 'new' cannot hijack `/new`.
+  const manualRoutes = [
+    { name: 'new', targetBot: 'new', webhookUrl: '', isDefault: false },
+    { name: 'NewBot', targetBot: 'NewBot', webhookUrl: '', isDefault: false }
+  ]
+  assert.equal(extractBotRouteCommand('/new hello', manualRoutes).matched, false)
+  const newBotMatch = extractBotRouteCommand('/NewBot hello', manualRoutes)
+  assert.equal(newBotMatch.matched, true)
+  if (newBotMatch.matched) {
+    assert.equal(newBotMatch.targetBot, 'NewBot')
+    assert.equal(newBotMatch.prompt, 'hello')
+  }
+
+  // extractNewCommand boundary verification.
+  assert.deepEqual(extractNewCommand('/new'), { matched: true, prompt: '' })
+  assert.deepEqual(extractNewCommand('  /NEW:  '), { matched: true, prompt: '' })
+  assert.deepEqual(extractNewCommand('/New：帮我看个问题'), { matched: true, prompt: '帮我看个问题' })
+  assert.deepEqual(extractNewCommand('/new 第一行\n第二行'), { matched: true, prompt: '第一行\n第二行' })
+  assert.equal(extractNewCommand('/new2 hello').matched, false)
+  assert.equal(extractNewCommand('/newbie').matched, false)
+  assert.equal(extractNewCommand('/new/sub').matched, false)
+})
+
+test('/new session reset across DM, /<BotName> /new, group @bot, allowGroupPrefixWithoutMention, non-Owner guards, and webhook mode', async () => {
+  let fakeNow = NOW
+  let seq = 0
+  const cliCalls: Array<{ to: string; chat: string; subject: string; stdin: string }> = []
+  const webhookHits: Array<{ url: string; targetBot: string; text: string }> = []
+  const originalFetch = globalThis.fetch
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const botMention = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'BridgeBot' }]
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.startsWith('https://hooks.orca.test/')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { target_bot: string; text: string }
+      webhookHits.push({ url, targetBot: body.target_bot, text: body.text })
+      return new Response('ok', { status: 200 })
+    }
+    return originalFetch(input as never, init)
+  }) as typeof fetch
+
+  try {
+    setWorkerTestOverrides({
+      createTransport: async () => transport,
+      startCallbackServer: false,
+      now: () => fakeNow,
+      runCliCommand: async (req) => {
+        const to = req.args[req.args.indexOf('--to') + 1]
+        const chat = req.args[req.args.indexOf('--chat') + 1]
+        const subject = req.args[req.args.indexOf('--subject') + 1]
+        cliCalls.push({ to, chat, subject, stdin: req.stdin ?? '' })
+        const assigned = chat === 'new' ? `reset_chat_${++seq}` : chat
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: makeOrcaSendFullJson({ chatId: assigned, messageId: `msg_${seq}`, body: req.stdin }),
+          stderr: ''
+        }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        appId: 'cli_team_app',
+        domain: 'https://open.feishu.cn',
+        targetBot: '大元帅 Boss',
+        dispatchMode: 'orca-cli',
+        webhookUrl: '',
+        botRoutes: 'Volt=充电专家 Volt\nBoss=大元帅 Boss',
+        allowedChatIds: 'oc_team_group',
+        autoConnect: true
+      },
+      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+      storage: {
+        [STORAGE_KEYS.owner]: {
+          ownerOpenId: 'ou_owner_1',
+          ownerDmChatId: 'oc_dm_owner',
+          pairedAt: fakeNow - 1000
+        }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    const ctrl = getActiveBridgeController()!
+
+    // 1. DM `/new` (pure reset): clears persisted session without waking Bot, replies confirmation, next DM starts `--chat new`.
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new_dm_1', text: '旧会话第一问' }))
+    assert.equal(cliCalls.length, 1)
+    assert.equal(cliCalls[0].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[0].chat, 'new')
+    const bossDmConvKey = ctrl.store.listRequests()[0].conversationKey
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey)?.chatId, 'reset_chat_1')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new_dm_2', text: '旧会话追问' }))
+    assert.equal(cliCalls.length, 2)
+    assert.equal(cliCalls[1].chat, 'reset_chat_1')
+
+    fakeNow += 1000
+    const textRepliesBeforeDmReset = transport.textReplies.length
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new_dm_reset', text: '/new' }))
+    assert.equal(cliCalls.length, 2, 'pure /new must NOT wake Orca Bot')
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey), undefined, 'DM chatId mapping cleared')
+    assert.equal(transport.textReplies.length, textRepliesBeforeDmReset + 1)
+    assert.match(
+      transport.textReplies.at(-1)?.text ?? '',
+      /已重置与 大元帅 Boss 的 Orca 会话，下一条消息将开启全新会话/
+    )
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new_dm_3', text: '重置后的第一条消息' }))
+    assert.equal(cliCalls.length, 3)
+    assert.equal(cliCalls[2].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[2].chat, 'new')
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey)?.chatId, 'reset_chat_2')
+
+    // 2. DM `/new <新需求>`: clears `reset_chat_2` and immediately dispatches stripped text via `--chat new`.
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new_dm_inline', text: '/new 帮我看个全新问题' }))
+    assert.equal(cliCalls.length, 4)
+    assert.equal(cliCalls[3].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[3].chat, 'new')
+    assert.equal(cliCalls[3].subject, '[飞书私聊] 帮我看个全新问题')
+    assert.match(cliCalls[3].stdin, /\[User Message\]\n帮我看个全新问题$/)
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey)?.chatId, 'reset_chat_3')
+
+    // Boundary check: `/new2 ...` in DM is NOT `/new` and reuses `reset_chat_3`.
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_new2_dm', text: '/new2 不是重置指令' }))
+    assert.equal(cliCalls.length, 5)
+    assert.equal(cliCalls[4].chat, 'reset_chat_3')
+    assert.match(cliCalls[4].stdin, /\[User Message\]\n\/new2 不是重置指令$/)
+
+    // 3. DM `/Volt /new`, `/Volt /new <新需求>`, and `/new /Volt <新需求>` reset ONLY `充电专家 Volt` without affecting `大元帅 Boss`.
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt_dm_1', text: '/Volt 查看充电协议' }))
+    assert.equal(cliCalls.length, 6)
+    assert.equal(cliCalls[5].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[5].chat, 'new')
+    const voltDmConvKey = ctrl.store.listRequests().find((r) => r.messageId === 'om_volt_dm_1')!.conversationKey
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'reset_chat_4')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt_dm_reset', text: '/Volt /new' }))
+    assert.equal(cliCalls.length, 6, 'pure /Volt /new must NOT wake Orca Bot')
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey), undefined, 'Volt DM session cleared')
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey)?.chatId, 'reset_chat_3', 'Boss DM session stays untouched')
+    assert.match(
+      transport.textReplies.at(-1)?.text ?? '',
+      /已重置与 充电专家 Volt 的 Orca 会话，下一条消息将开启全新会话/
+    )
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt_dm_2', text: '/Volt 重置后继续问快充' }))
+    assert.equal(cliCalls.length, 7)
+    assert.equal(cliCalls[6].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[6].chat, 'new')
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'reset_chat_5')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt_dm_inline_1', text: '/Volt /new 一步重置快充问题' }))
+    assert.equal(cliCalls.length, 8)
+    assert.equal(cliCalls[7].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[7].chat, 'new')
+    assert.match(cliCalls[7].stdin, /\[User Message\]\n一步重置快充问题$/)
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'reset_chat_6')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_volt_dm_inline_2', text: '/new /Volt 前置 new 同样支持' }))
+    assert.equal(cliCalls.length, 9)
+    assert.equal(cliCalls[8].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[8].chat, 'new')
+    assert.match(cliCalls[8].stdin, /\[User Message\]\n前置 new 同样支持$/)
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'reset_chat_7')
+
+    // 4. Group chat: existing rule (normal @bot without `/<BotName>` is ignored) stays intact!
+    fakeNow += 1000
+    const repliesBeforeGroupIgnore = transport.textReplies.length + transport.cardReplies.length
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_no_prefix',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 群聊不带路由前缀不应触发',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 9)
+    assert.equal(transport.textReplies.length + transport.cardReplies.length, repliesBeforeGroupIgnore)
+
+    // 5. Group chat `@bot /new` & `@bot /new <新需求>` (resets default `大元帅 Boss` in that group thread).
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_boss_1',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '@_user_1 /Boss 群话题默认 Bot 第一轮',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 10)
+    assert.equal(cliCalls[9].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[9].chat, 'new')
+    const bossGrpConvKey = ctrl.store.listRequests().find((r) => r.messageId === 'om_grp_boss_1')!.conversationKey
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_8')
+
+    // Bare `/new` in group WITHOUT `@bot` while allowGroupPrefixWithoutMention is false -> ignored, session intact!
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_bare_new_off',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '/new'
+      })
+    )
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_8')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_boss_reset',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '@_user_1 /new',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 10, 'group @bot /new must NOT wake Orca Bot')
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey), undefined, 'group default targetBot session cleared')
+    assert.match(
+      transport.textReplies.at(-1)?.text ?? '',
+      /已重置与 大元帅 Boss 的 Orca 会话，下一条消息将开启全新会话/
+    )
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_boss_2',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '@_user_1 /Boss 群话题重置后的消息',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 11)
+    assert.equal(cliCalls[10].chat, 'new')
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_9')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_boss_inline',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '@_user_1 /new 群聊一步重置默认 Bot',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 12)
+    assert.equal(cliCalls[11].to, 'bot:大元帅 Boss')
+    assert.equal(cliCalls[11].chat, 'new')
+    assert.match(cliCalls[11].stdin, /\[User Message\]\n群聊一步重置默认 Bot$/)
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_10')
+
+    // 6. Group chat `@bot /Volt /new` & `@bot /Volt /new <新需求>` (including root/thread alias keys cleanup!).
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_v_root',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 /Volt 群内开启快充话题',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 13)
+    assert.equal(cliCalls[12].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[12].chat, 'new')
+    const voltRootConvKey = ctrl.store.listRequests().find((r) => r.messageId === 'om_grp_v_root')!.conversationKey
+    assert.equal(ctrl.store.getChatSession(voltRootConvKey)?.chatId, 'reset_chat_11')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_v_reset',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_v_root',
+        parentId: 'om_grp_v_root',
+        threadId: 'omt_reply_om_grp_v_root',
+        text: '@_user_1 /Volt /new',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 13, 'group @bot /Volt /new must NOT wake Orca Bot')
+    assert.equal(ctrl.store.getChatSession(voltRootConvKey), undefined, 'root alias session also cleared')
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_10', 'Boss group session untouched')
+    assert.match(
+      transport.textReplies.at(-1)?.text ?? '',
+      /已重置与 充电专家 Volt 的 Orca 会话，下一条消息将开启全新会话/
+    )
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_v_after_reset',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_v_root',
+        parentId: 'om_grp_v_root',
+        threadId: 'omt_reply_om_grp_v_root',
+        text: '@_user_1 /Volt 重置后再问快充',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 14)
+    assert.equal(cliCalls[13].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[13].chat, 'new')
+    const voltThreadConvKey = ctrl.store.listRequests().find((r) => r.messageId === 'om_grp_v_after_reset')!.conversationKey
+    assert.equal(ctrl.store.getChatSession(voltThreadConvKey)?.chatId, 'reset_chat_12')
+
+    fakeNow += 1000
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_grp_v_inline',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_v_root',
+        parentId: 'om_grp_v_root',
+        threadId: 'omt_reply_om_grp_v_root',
+        text: '@_user_1 /Volt /new 群内一步重置快充',
+        mentions: botMention
+      })
+    )
+    assert.equal(cliCalls.length, 15)
+    assert.equal(cliCalls[14].to, 'bot:充电专家 Volt')
+    assert.equal(cliCalls[14].chat, 'new')
+    assert.match(cliCalls[14].stdin, /\[Owner request\]\n群内一步重置快充$/)
+    assert.equal(ctrl.store.getChatSession(voltThreadConvKey)?.chatId, 'reset_chat_13')
+
+    // 7. Non-Owner sending `/new` in DM or group (with @bot or with allowGroupPrefixWithoutMention) NEVER deletes Owner sessions!
+    await worker.request('bridge.updateSettings', { allowGroupPrefixWithoutMention: true })
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_stranger_dm_new_1',
+        chatId: 'oc_dm_stranger',
+        senderOpenId: 'ou_stranger_99',
+        text: '/new'
+      })
+    )
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /已绑定其他 Owner/)
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_stranger_dm_new_2',
+        chatId: 'oc_dm_owner',
+        senderOpenId: 'ou_stranger_99',
+        text: '/Volt /new 恶意重置'
+      })
+    )
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /已绑定其他 Owner/)
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_stranger_grp_at_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        senderOpenId: 'ou_stranger_99',
+        text: '@_user_1 /new',
+        mentions: botMention
+      })
+    )
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_stranger_grp_at_volt_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_v_root',
+        threadId: 'omt_reply_om_grp_v_root',
+        senderOpenId: 'ou_stranger_99',
+        text: '@_user_1 /Volt /new',
+        mentions: botMention
+      })
+    )
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_stranger_grp_bare_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        senderOpenId: 'ou_stranger_99',
+        text: '/new'
+      })
+    )
+
+    // Verify EVERY single Owner session mapping survived all non-Owner attempts!
+    assert.equal(cliCalls.length, 15)
+    assert.equal(ctrl.store.getChatSession(bossDmConvKey)?.chatId, 'reset_chat_3')
+    assert.equal(ctrl.store.getChatSession(voltDmConvKey)?.chatId, 'reset_chat_7')
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey)?.chatId, 'reset_chat_10')
+    assert.equal(ctrl.store.getChatSession(voltThreadConvKey)?.chatId, 'reset_chat_13')
+
+    // Owner bare `/new` in group WITH allowGroupPrefixWithoutMention enabled works cleanly!
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_owner_grp_bare_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        threadId: 'omt_boss_topic',
+        text: '/new'
+      })
+    )
+    assert.equal(ctrl.store.getChatSession(bossGrpConvKey), undefined)
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /已重置与 大元帅 Boss 的 Orca 会话/)
+
+    // Group `owner-dm` mode: `@bot /Volt /new` stays silent in the group and sends notice card to Owner DM!
+    await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+    const grpTextRepliesBeforeDmMode = transport.textReplies.length
+    const dmCardsBeforeDmMode = transport.sentCards.length
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_owner_grp_dm_mode_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        rootId: 'om_grp_v_root',
+        threadId: 'omt_reply_om_grp_v_root',
+        text: '@_user_1 /Volt /new',
+        mentions: botMention
+      })
+    )
+    assert.equal(ctrl.store.getChatSession(voltThreadConvKey), undefined)
+    assert.equal(transport.textReplies.length, grpTextRepliesBeforeDmMode, 'no group reply in owner-dm mode')
+    assert.equal(transport.sentCards.length, dmCardsBeforeDmMode + 1)
+    assert.match(JSON.stringify(transport.sentCards.at(-1)?.card), /已重置与 充电专家 Volt 的 Orca 会话/)
+    await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+
+    // 8. Webhook mode: pure `/new` & `/Volt /new` return clear Chinese hint without calling webhook;
+    //    `/new <新需求>` strips `/new` and dispatches via webhook!
+    await worker.request('bridge.updateSettings', {
+      dispatchMode: 'webhook',
+      webhookUrl: 'https://hooks.orca.test/boss',
+      botRoutes: 'Volt=充电专家 Volt=https://hooks.orca.test/volt'
+    })
+
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_wh_pure_new', text: '/new' }))
+    assert.equal(webhookHits.length, 0, 'webhook mode pure /new must not trigger webhook')
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /webhook 派发模式.*每次请求.*全新的 Orca 会话/)
+
+    await transport.simulateIncoming(
+      makeMessage({
+        messageId: 'om_wh_grp_volt_new',
+        chatId: 'oc_team_group',
+        chatType: 'group',
+        text: '@_user_1 /Volt /new',
+        mentions: botMention
+      })
+    )
+    assert.equal(webhookHits.length, 0)
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /webhook 派发模式.*充电专家 Volt/)
+
+    await transport.simulateIncoming(
+      makeMessage({ messageId: 'om_wh_new_with_prompt', text: '/Volt /new webhook 模式下带新需求' })
+    )
+    assert.deepEqual(webhookHits, [
+      {
+        url: 'https://hooks.orca.test/volt',
+        targetBot: '充电专家 Volt',
+        text: 'webhook 模式下带新需求'
+      }
+    ])
+
+    // 9. Unpaired state: `/new` in DM is intercepted by pairing guard without waking Bot.
+    await worker.request('bridge.revokePairing')
+    await transport.simulateIncoming(makeMessage({ messageId: 'om_unpaired_new', text: '/new 尝试在未配对时触发' }))
+    assert.equal(webhookHits.length, 1)
+    assert.match(transport.textReplies.at(-1)?.text ?? '', /尚未完成 Owner 认主/)
 
     await worker.deactivate()
   } finally {

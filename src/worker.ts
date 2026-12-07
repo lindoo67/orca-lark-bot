@@ -256,7 +256,8 @@ export class BridgeWorkerController {
         dispatch: (payload, options) =>
           this.settings.dispatchMode === 'webhook'
             ? webhookDispatcher.dispatch(payload, options)
-            : cliDispatcher.dispatch(payload, options)
+            : cliDispatcher.dispatch(payload, options),
+        resetSession: (conversationKey) => cliDispatcher.resetSession(conversationKey)
       }
 
     this.engine = new BridgeEngine({

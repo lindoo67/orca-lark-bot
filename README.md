@@ -6,7 +6,7 @@
 | :---: | :---: |
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
-- **一飞书话题一 Orca 会话复用（默认 `orca-cli` 模式，兼容 `webhook` 模式）**：默认通过本机 `orca orchestration send` 将飞书话题/私聊直接投递到目标 Orca Bot（**免配置 Webhook 自动化与 URL**）：首次消息自动 `--chat new` 新建专属会话并持久化 `conversationKey -> chatId`，同话题后续追问自动携带 `--chat <chatId>` 复用原 Orca 会话（若原会话已关闭/不存在则自动重建）；同时完整保留原 `webhook.call` HTTP POST 模式（`dispatchMode = webhook`）无损兼容。Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
+- **一飞书话题一 Orca 会话复用（默认 `orca-cli` 模式，支持 `/new` 重置会话，兼容 `webhook` 模式）**：默认通过本机 `orca orchestration send` 将飞书话题/私聊直接投递到目标 Orca Bot（**免配置 Webhook 自动化与 URL**）：首次消息自动 `--chat new` 新建专属会话并持久化 `conversationKey -> chatId`，同话题后续追问自动携带 `--chat <chatId>` 复用原 Orca 会话（若原会话已关闭/不存在则自动重建）；Owner 也可随时发送 `/new`（或 `/<别名或Bot名> /new`，支持直接附带新需求）重置当前会话并开启全新 Orca 会话；同时完整保留原 `webhook.call` HTTP POST 模式（`dispatchMode = webhook`）无损兼容。Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
 - **`/<别名或Bot名>` 路径式多 Bot 路由（支持带空格 Bot 名与短别名映射）**：白名单群通过 `@机器人 /<别名或Bot名> <需求>` 精准触发对应 Orca Bot（大小写不敏感、按最长前缀匹配并校验空白/结尾边界，避免 `/Volt2` 误匹配 `/Volt`；完整支持「`充电专家 Volt`」「`大元帅 Boss`」等带空格 Bot 名）；私聊默认直通 `targetBot`，亦支持 `/<别名或Bot名> <需求>` 按需路由到 `botRoutes` 中的其他 Bot（`orca-cli` 模式下支持 `Volt=充电专家 Volt` 短别名映射或直接填真实 Bot 名，无需任何 URL）。
 - **跨会话上下文与附件自动落盘**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。私聊直发、引用消息与合并转发子消息中的**日志文件 / 压缩包 / 图片 / 音视频附件**自动通过飞书 `im:resource` 接口流式下载到本机只读文件（严格清洗文件名防路径穿越，单文件大小上限熔断，过期自动清理），并将本地绝对路径附给 Orca Bot；缺失权限或超限时优雅降级为中文提示，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
@@ -148,7 +148,10 @@ orca automations create \
    - **其他情况**（手动创建，或者没拿到创建者账号、核对不一致）：点击「**生成配对码**」，在飞书私聊该机器人发送 `/pair <6位配对码>` 完成 Owner 认主；
 5. 开始使用：
    - **私聊（DM）**：直接发消息默认直通 `Target Orca Bot`（支持带空格 Bot 名，如 `大元帅 Boss`）；若在插件设置 `botRoutes` 中配置了额外路由或短别名，可用 `/<别名或Bot名> <需求>`（例如 `/Volt 帮我看下充电曲线` 或 `/充电专家 Volt 帮我看下充电曲线`）精准路由到对应真实 Bot；
-   - **白名单群**：在插件设置 `allowedChatIds` 填入群 `chat_id`（多个以逗号或换行分隔，或填 `*` 放行机器人所在的全部群聊；仍仅限已配对 Owner 触发）后，群内发送 `@机器人 /<别名或Bot名> <需求>`（例如 `@机器人 /Volt 帮我看下当前分支改动` 或 `@机器人 /充电专家 Volt 帮我看下当前分支改动`，大小写不敏感）即可触发。
+   - **白名单群**：在插件设置 `allowedChatIds` 填入群 `chat_id`（多个以逗号或换行分隔，或填 `*` 放行机器人所在的全部群聊；仍仅限已配对 Owner 触发）后，群内发送 `@机器人 /<别名或Bot名> <需求>`（例如 `@机器人 /Volt 帮我看下当前分支改动` 或 `@机器人 /充电专家 Volt 帮我看下当前分支改动`，大小写不敏感）即可触发；
+   - **重置 Orca 会话（`/new`）**：已配对 Owner 可随时重置当前私聊或群话题对应的持久 Orca 会话映射：
+     - **仅重置不唤醒 Bot**：私聊发送 `/new`（重置默认 `Target Orca Bot`）或 `/<别名或Bot名> /new`（重置指定 Bot）；白名单群发送 `@机器人 /new`（重置默认 `Target Orca Bot`）或 `@机器人 /<别名或Bot名> /new`（开启 `allowGroupPrefixWithoutMention` 后 Owner 亦可免 `@机器人`）。桥接仅清除该 `conversation_key` 的会话映射并直接回复确认消息（`webhook` 模式下每次请求本就是独立新会话，会返回相应中文说明）。
+     - **重置并立即开启新会话执行**：直接附带新需求文本，例如私聊 `/new 帮我看个新问题`、`/Volt /new 帮我看个新问题`（亦支持 `/new /Volt 帮我看个新问题`），或白名单群 `@机器人 /new 帮我看个新问题`、`@机器人 /Volt /new 帮我看个新问题`，桥接会先清除旧 `chatId` 映射，再以剥离前缀后的新需求文本立即通过 `--chat new` 创建全新 Orca 会话并保存新 `chatId`。
 
 ### 多 Bot 路由配置（可选）
 
@@ -163,7 +166,7 @@ Lux=稳定性专家 Lux
 Boss=大元帅 Boss
 ```
 
-> 配置 `Volt=充电专家 Volt` 后，飞书中输入 `/Volt hello` 或 `/充电专家 Volt hello`（大小写不敏感，按最长前缀匹配并要求前缀后紧跟空白、冒号或消息结尾，防止 `/Volt2` 误匹配 `/Volt`）均会路由到真实 Orca Bot `充电专家 Volt`，提取出的任务正文为 `hello`，且同一话题中混用短别名与真实名会复用同一个 Orca 会话。
+> 配置 `Volt=充电专家 Volt` 后，飞书中输入 `/Volt hello` 或 `/充电专家 Volt hello`（大小写不敏感，按最长前缀匹配并要求前缀后紧跟空白、冒号或消息结尾，防止 `/Volt2` 误匹配 `/Volt`）均会路由到真实 Orca Bot `充电专家 Volt`，提取出的任务正文为 `hello`，且同一话题中混用短别名与真实名会复用同一个 Orca 会话。注意：`new` 为内置保留指令词（大小写不敏感），不可配置为 Bot 路由名或别名。
 
 - **`webhook` 模式**：按每行 `BotName=WebhookURL`（支持带空格 Bot 名，或 `Alias=Real Bot Name=WebhookURL`）或 JSON 对象配置：
 

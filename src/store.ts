@@ -365,16 +365,17 @@ export class BridgeStore {
   }
 
   /**
-   * Removes a stale Orca Chat mapping (and any alias keys pointing to the same closed `deadChatId`).
+   * Removes a stale or user-reset Orca Chat mapping (and any alias keys pointing to the same `chatId`).
    */
   async deleteChatSession(conversationKey: string, deadChatId?: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
       const next = new Map(this.sessionsMap)
+      const targetChatId = deadChatId ?? next.get(conversationKey)?.chatId
       let deleted = next.delete(conversationKey)
-      if (deadChatId) {
+      if (targetChatId) {
         for (const [key, entry] of next.entries()) {
-          if (entry.chatId === deadChatId) {
+          if (entry.chatId === targetChatId) {
             next.delete(key)
             deleted = true
           }

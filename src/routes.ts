@@ -8,6 +8,21 @@ import type { BotRouteEntry, BotRouteSummary, DispatchMode } from './types'
 export const VALID_BOT_NAME_RE =
   /^[^\s/:：\u0000-\u001f\u007f-\u009f]+(?: +[^\s/:：\u0000-\u001f\u007f-\u009f]+)*$/
 
+/**
+ * Built-in slash command keywords reserved by the bridge (case-insensitive) so they can never be
+ * configured as a Bot route trigger, alias, or targetBot name.
+ */
+export const RESERVED_BOT_ROUTE_NAMES = new Set(['new'])
+
+export function isReservedBotRouteName(name: string): boolean {
+  return RESERVED_BOT_ROUTE_NAMES.has(name.trim().toLowerCase())
+}
+
+export function isValidBotRouteName(name: string): boolean {
+  const trimmed = name.trim()
+  return Boolean(trimmed) && VALID_BOT_NAME_RE.test(trimmed) && !isReservedBotRouteName(trimmed)
+}
+
 const HTTP_WEBHOOK_URL_RE = /^https?:\/\/\S+$/i
 
 interface ParsedRoutePair {
@@ -34,7 +49,7 @@ function parseRouteKeyValue(
   allowEmptyWebhook: boolean
 ): ParsedRoutePair | null {
   const name = rawKey.trim()
-  if (!name || !VALID_BOT_NAME_RE.test(name)) return null
+  if (!isValidBotRouteName(name)) return null
 
   const val = rawVal.trim()
   if (HTTP_WEBHOOK_URL_RE.test(val)) {
@@ -46,7 +61,7 @@ function parseRouteKeyValue(
   if (nestedEq > 0) {
     const maybeTarget = val.slice(0, nestedEq).trim()
     const maybeUrl = val.slice(nestedEq + 1).trim()
-    if (VALID_BOT_NAME_RE.test(maybeTarget) && HTTP_WEBHOOK_URL_RE.test(maybeUrl)) {
+    if (isValidBotRouteName(maybeTarget) && HTTP_WEBHOOK_URL_RE.test(maybeUrl)) {
       return { name, targetBot: maybeTarget, webhookUrl: maybeUrl }
     }
   }
@@ -58,7 +73,7 @@ function parseRouteKeyValue(
   if (!val) {
     return { name, targetBot: name, webhookUrl: '' }
   }
-  if (VALID_BOT_NAME_RE.test(val)) {
+  if (isValidBotRouteName(val)) {
     return { name, targetBot: val, webhookUrl: '' }
   }
   return null
@@ -82,7 +97,7 @@ function parseExtraRoutePairs(raw: string, allowEmptyWebhook: boolean): ParsedRo
           if (eqIndex > 0) {
             const pair = parseRouteKeyValue(token.slice(0, eqIndex), token.slice(eqIndex + 1), true)
             if (pair) entries.push(pair)
-          } else if (VALID_BOT_NAME_RE.test(token)) {
+          } else if (isValidBotRouteName(token)) {
             entries.push({ name: token, targetBot: token, webhookUrl: '' })
           }
         }
@@ -129,7 +144,7 @@ function parseExtraRoutePairs(raw: string, allowEmptyWebhook: boolean): ParsedRo
     if (allowEmptyWebhook && eqIndex < 0) {
       for (const token of line.split(/[,;，；\t]+/)) {
         const name = token.trim()
-        if (name && VALID_BOT_NAME_RE.test(name)) {
+        if (isValidBotRouteName(name)) {
           entries.push({ name, targetBot: name, webhookUrl: '' })
         }
       }
@@ -151,7 +166,7 @@ export function resolveBotRoutes(params: {
   dispatchMode?: DispatchMode
 }): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
   const rawDefault = params.targetBot.trim()
-  const defaultName = rawDefault && VALID_BOT_NAME_RE.test(rawDefault) ? rawDefault : 'MyBot'
+  const defaultName = isValidBotRouteName(rawDefault) ? rawDefault : 'MyBot'
   const defaultUrl = params.webhookUrl.trim()
   const allowEmptyWebhook = params.dispatchMode === 'orca-cli'
 
@@ -196,7 +211,7 @@ export function findBotRouteByName(
   candidateName: string
 ): BotRouteEntry | undefined {
   const target = candidateName.trim().toLowerCase()
-  if (!target) return undefined
+  if (!target || isReservedBotRouteName(target)) return undefined
   return (
     routes.find((r) => r.name.toLowerCase() === target) ??
     routes.find((r) => r.targetBot?.trim().toLowerCase() === target)

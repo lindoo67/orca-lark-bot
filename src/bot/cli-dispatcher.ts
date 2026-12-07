@@ -560,8 +560,18 @@ export class OrcaCliDispatcher implements BotDispatcher {
       })
     }
     return this.withConversationLock(payload.conversation_key, () =>
-      this.dispatchSerialized(payload, targetBot, options?.sessionAliasKeys)
+      this.dispatchSerialized(payload, targetBot, options?.sessionAliasKeys, options?.forceNewSession)
     )
+  }
+
+  resetSession(conversationKey: string): Promise<void> {
+    const cleanKey = conversationKey.trim()
+    if (!cleanKey) return Promise.resolve()
+    return this.withConversationLock(cleanKey, async () => {
+      await this.store.deleteChatSession(cleanKey).catch((err) => {
+        this.log(`orca-cli session reset failed: ${formatErrorWithCause(err)}`)
+      })
+    })
   }
 
   private withConversationLock<T>(conversationKey: string, fn: () => Promise<T>): Promise<T> {
@@ -665,7 +675,8 @@ export class OrcaCliDispatcher implements BotDispatcher {
   private async dispatchSerialized(
     payload: BotDispatchPayload,
     targetBot: string,
-    aliasKeys?: readonly string[]
+    aliasKeys?: readonly string[],
+    forceNewSession?: boolean
   ): Promise<BotDispatchResult> {
     await this.store.load()
     const rawEnv = this.baseEnv ?? process.env
@@ -687,7 +698,13 @@ export class OrcaCliDispatcher implements BotDispatcher {
     let attempts = 0
     let sessionRebuilt = false
 
-    if (existingChatId) {
+    if (forceNewSession && existingChatId) {
+      await this.store.deleteChatSession(payload.conversation_key, existingChatId).catch((err) => {
+        this.log(`orca-cli forced session reset delete failed: ${formatErrorWithCause(err)}`)
+      })
+    }
+
+    if (existingChatId && !forceNewSession) {
       attempts++
       const reuseRes = await this.runCommand({
         command,
