@@ -15,6 +15,7 @@ const SETTINGS: BridgeSettings = {
   domain: 'https://open.feishu.cn',
   targetBot: 'Agent',
   dispatchMode: 'webhook',
+  orcaCliPath: '',
   webhookUrl: 'https://example.com/bridge',
   botRoutes: '',
   allowedChatIds: 'oc_group',

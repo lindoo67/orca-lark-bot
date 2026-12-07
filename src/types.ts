@@ -96,6 +96,40 @@ export function validateFileDownloadDir(
   return { ok: true, value: trimmed }
 }
 
+/**
+ * Pure validation for custom Orca CLI executable path (`orcaCliPath`, used in `orca-cli` mode).
+ * Empty string selects automatic probing (`linux-orca-cli-shim`, AppImage `orca-ide`, macOS app
+ * bundle, `~/.local/bin/orca-ide`); custom paths must be an absolute executable file path
+ * (`/abs/bin/orca-ide`, `~/.local/bin/orca-ide`, or `C:\abs\orca.cmd`) without `..` segments.
+ */
+export function validateOrcaCliPath(
+  value: unknown
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'orcaCliPath must be a string' }
+  }
+  const trimmed = value.trim()
+  if (trimmed === '') {
+    return { ok: true, value: '' }
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { ok: false, error: 'orcaCliPath must not contain control characters' }
+  }
+  const isPosixAbs = trimmed.startsWith('/')
+  const isHomeRel = trimmed.startsWith('~/')
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmed)
+  if (!isPosixAbs && !isHomeRel && !isWinAbs) {
+    return { ok: false, error: 'orcaCliPath must be an absolute executable path (or empty for auto-detect)' }
+  }
+  if (/[\\/]$/.test(trimmed)) {
+    return { ok: false, error: 'orcaCliPath must point to the executable file, not a directory' }
+  }
+  if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(trimmed)) {
+    return { ok: false, error: 'orcaCliPath must not contain ".." segments' }
+  }
+  return { ok: true, value: trimmed }
+}
+
 export type BridgeRequestStatus =
   | 'received'
   | 'dispatched'
@@ -142,6 +176,8 @@ export interface BridgeSettings {
   domain: string
   targetBot: string
   dispatchMode: DispatchMode
+  /** Optional custom path to Orca CLI executable (e.g. `/home/ubuntu/.local/bin/orca-ide`); empty auto-detects. */
+  orcaCliPath: string
   webhookUrl: string
   botRoutes: string
   allowedChatIds: string
@@ -364,6 +400,7 @@ export interface BridgeSnapshot {
   connection: ConnectionSnapshot
   targetBot: string
   dispatchMode: DispatchMode
+  orcaCliPath: string
   appId: string
   domain: string
   hasAppSecret: boolean

@@ -21,6 +21,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     },
     targetBot: 'MyBot',
     dispatchMode: 'orca-cli',
+    orcaCliPath: '',
     appId: 'cli_demo_app',
     domain: 'https://open.feishu.cn',
     hasAppSecret: false,
@@ -629,6 +630,7 @@ test('orca-cli mode setup wizard and route badges never block on missing webhook
   assert.equal(view.find({ type: 'ListItem', label: 'Webhook URL' }), null)
   assert.equal(view.find({ label: '粘贴 Webhook URL' }), null)
   assert.equal(view.find({ label: 'Orca Bot Webhook URL' }), null)
+  assert.ok(view.find({ label: 'Orca CLI Path' }))
   assert.ok(view.find({ text: 'Orca CLI · 话题复用 (3)' }))
 
   // URL-less routes render with 'success' tone (not 'warning') in orca-cli mode.
@@ -636,11 +638,29 @@ test('orca-cli mode setup wizard and route badges never block on missing webhook
   assert.ok(coderBadge)
   assert.equal(coderBadge.props.tone, 'success')
 
-  // Switching Bot 派发模式 updates settings immediately and reveals webhook configuration UI.
+  // Validate and save custom Orca CLI Path in orca-cli mode, then clear back to auto-detect.
+  await view.type({ label: 'Orca CLI Path' }, 'orca', { replace: true })
+  await view.press({ text: '保存基础配置' })
+  assert.equal(patches.length, 0)
+  assert.ok(view.find({ text: /Orca CLI Path 需填写可执行文件的绝对路径/ }))
+
+  await view.type({ label: 'Orca CLI Path' }, '/home/ubuntu/.local/bin/orca-ide', { replace: true })
+  await view.press({ text: '保存基础配置' })
+  assert.equal(patches.length, 1)
+  assert.equal((patches[0] as { orcaCliPath?: string }).orcaCliPath, '/home/ubuntu/.local/bin/orca-ide')
+  assert.equal(view.valueOf({ label: 'Orca CLI Path' }), '/home/ubuntu/.local/bin/orca-ide')
+
+  await view.type({ label: 'Orca CLI Path' }, '', { replace: true })
+  await view.press({ text: '保存基础配置' })
+  assert.equal(patches.length, 2)
+  assert.equal((patches[1] as { orcaCliPath?: string }).orcaCliPath, '')
+
+  // Switching Bot 派发模式 updates settings immediately, hides Orca CLI Path, and reveals webhook configuration UI.
   assert.equal(view.valueOf({ label: 'Bot 派发模式' }), 'orca-cli')
   await view.select({ label: 'Bot 派发模式' }, 'webhook')
-  assert.deepEqual(patches, [{ dispatchMode: 'webhook' }])
+  assert.deepEqual(patches[2], { dispatchMode: 'webhook' })
   assert.equal(view.valueOf({ label: 'Bot 派发模式' }), 'webhook')
+  assert.equal(view.find({ label: 'Orca CLI Path' }), null)
   assert.ok(view.find({ type: 'ListItem', label: 'Webhook URL' }))
   assert.ok(view.find({ label: 'Orca Bot Webhook URL' }))
 

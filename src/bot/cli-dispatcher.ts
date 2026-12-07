@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { accessSync, constants as fsConstants, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { truncateRunes } from '../lark/message-content'
 import { OWNER_REQUEST_HEADER } from '../lark/message-context'
@@ -16,11 +18,30 @@ export const DEFAULT_CLI_TIMEOUT_MS = 20_000
 const MAX_CLI_STREAM_BYTES = 512 * 1024
 const MAX_SUBJECT_RUNES = 60
 
-/** Ambient Orca Run/terminal/remote env vars stripped so worker calls always run as local bridge sender. */
-const STRIPPED_ORCA_ENV_KEYS = [
+export const SYSTEM_SCREEN_READER_ERROR_HINT =
+  '误调用了 Linux 系统屏幕阅读器 (/usr/bin/orca) 而非 Orca IDE CLI。请在插件配置「Orca CLI Path」中填写 Orca CLI 绝对路径（如 /home/ubuntu/.local/bin/orca-ide），或在 Orca 中重新注册 CLI。'
+
+/**
+ * Ambient Orca Run/session/terminal/remote env vars stripped so worker calls always run as local
+ * bridge sender (`lark-bot-bridge`), while preserving `ORCA_USER_DATA_PATH` for the Linux CLI shim.
+ */
+export const STRIPPED_ORCA_ENV_KEYS = [
   'ORCA_TERMINAL_HANDLE',
+  'ORCA_SESSION_ID',
+  'ORCA_STRUCTURED_SESSION',
   'ORCA_AGENT_SESSION_ID',
+  'ORCA_AGENT_SESSION_SPAWN_TOKEN',
+  'ORCA_AGENT_SESSION_TOOL_TOKEN',
+  'ORCA_SHARED_TOOL_PROCESS_PROVIDER',
+  'ORCA_BOT_TOOLS_TOKEN',
+  'ORCA_MCP_TOKEN',
+  'ORCA_AGENT_PANE',
   'ORCA_AGENT_PANE_ID',
+  'ORCA_PANE_KEY',
+  'ORCA_TAB_ID',
+  'ORCA_WORKTREE_ID',
+  'ORCA_AGENT_LAUNCH',
+  'ORCA_AGENT_LAUNCH_TOKEN',
   'ORCA_RUN_ID',
   'ORCA_DISPATCH_ID',
   'ORCA_TASK_ID',
@@ -48,6 +69,11 @@ export interface CliCommandResult {
 
 export type CliCommandRunner = (req: CliCommandRequest) => Promise<CliCommandResult>
 
+export interface ResolveOrcaCliOptions {
+  platform?: string
+  homeDir?: string
+}
+
 export function buildCleanCliEnv(
   baseEnv: Record<string, string | undefined> = process.env
 ): Record<string, string | undefined> {
@@ -58,15 +84,118 @@ export function buildCleanCliEnv(
   return clean
 }
 
-export function resolveOrcaCliCommand(
-  env: Record<string, string | undefined> = process.env
+export function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false
+    if (process.platform !== 'win32') {
+      accessSync(filePath, fsConstants.X_OK)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function expandCliCommandPath(
+  command: string,
+  env: Record<string, string | undefined> = process.env,
+  homeDirOverride?: string
 ): string {
+  const trimmed = command.trim()
+  if (trimmed.startsWith('~/')) {
+    const home = homeDirOverride?.trim() || env.HOME?.trim() || homedir()
+    return home ? join(home, trimmed.slice(2)) : trimmed
+  }
+  return trimmed
+}
+
+/**
+ * Extracts active Linux AppImage mount roots (`/tmp/.mount_orca-*`) from desktop/runtime env vars.
+ */
+export function extractLinuxAppImageMountDirs(
+  env: Record<string, string | undefined>
+): string[] {
+  const sources = [
+    env.GSETTINGS_SCHEMA_DIR,
+    env.XDG_DATA_DIRS,
+    env.APPDIR,
+    env.PATH
+  ]
+  const seen = new Set<string>()
+  for (const raw of sources) {
+    if (!raw) continue
+    for (const part of raw.split(':')) {
+      const entry = part.trim()
+      if (!entry) continue
+      const match = /^(\/[^\0:]*?\/\.mount_orca-[^/]+)(?:\/|$)/.exec(entry)
+      if (match?.[1]) {
+        seen.add(match[1])
+      }
+    }
+  }
+  return [...seen]
+}
+
+/**
+ * Resolves the Orca IDE CLI executable without accidentally hitting Ubuntu's `/usr/bin/orca`
+ * GNOME Screen Reader when `ORCA_CLI_COMMAND` / `ORCA_CLI_BIN_DIR` are absent in `trusted-worker`.
+ */
+export function resolveOrcaCliCommand(
+  env: Record<string, string | undefined> = process.env,
+  existsFn: (filePath: string) => boolean = isExecutableFile,
+  options?: ResolveOrcaCliOptions
+): string {
+  const platform = options?.platform ?? process.platform ?? 'linux'
+
   const explicit = env.ORCA_CLI_COMMAND?.trim()
-  if (explicit) return explicit
+  if (explicit) {
+    return expandCliCommandPath(explicit, env, options?.homeDir)
+  }
+
   const binDir = env.ORCA_CLI_BIN_DIR?.trim()
   if (binDir) {
-    return join(binDir, process.platform === 'win32' ? 'orca.cmd' : 'orca')
+    const expandedBinDir = expandCliCommandPath(binDir, env, options?.homeDir)
+    return join(expandedBinDir, platform === 'win32' ? 'orca.cmd' : 'orca')
   }
+
+  const resolvedHome =
+    options?.homeDir?.trim() ||
+    env.HOME?.trim() ||
+    (platform === 'win32' ? env.USERPROFILE?.trim() : undefined) ||
+    homedir()
+
+  if (platform === 'linux') {
+    const rawUserData = env.ORCA_USER_DATA_PATH?.trim()
+    const userDataDir = rawUserData
+      ? expandCliCommandPath(rawUserData, env, resolvedHome)
+      : join(resolvedHome, '.config', 'orca')
+    const linuxShim = join(userDataDir, 'linux-orca-cli-shim', 'orca')
+    if (existsFn(linuxShim)) {
+      return linuxShim
+    }
+
+    for (const mountDir of extractLinuxAppImageMountDirs(env)) {
+      const appImageCli = join(mountDir, 'resources', 'bin', 'orca-ide')
+      if (existsFn(appImageCli)) {
+        return appImageCli
+      }
+    }
+  }
+
+  if (platform === 'darwin' || (options?.platform === undefined && platform !== 'win32')) {
+    const macAppCli = '/Applications/Orca.app/Contents/Resources/bin/orca-ide'
+    if (existsFn(macAppCli)) {
+      return macAppCli
+    }
+  }
+
+  if (platform !== 'win32' && resolvedHome) {
+    const localBinCli = join(resolvedHome, '.local', 'bin', 'orca-ide')
+    if (existsFn(localBinCli)) {
+      return localBinCli
+    }
+  }
+
   return 'orca'
 }
 
@@ -226,6 +355,20 @@ export type ParsedCliSendOutcome =
   | { ok: false; code?: string; message: string }
 
 /**
+ * True when stdout/stderr came from the Ubuntu / GNOME Screen Reader (`/usr/bin/orca`) rather than
+ * the Orca IDE CLI.
+ */
+export function isSystemScreenReaderOutput(text: string): boolean {
+  return (
+    /\bscreen reader\b/i.test(text) ||
+    /The following are not valid:\s*orchestration\b/i.test(text) ||
+    /\borca\s+--replace\b/i.test(text) ||
+    /gitlab\.gnome\.org\/GNOME\/orca/i.test(text) ||
+    /屏幕阅读器/.test(text)
+  )
+}
+
+/**
  * Parses `orca orchestration send ... --json --full` output (both concise and `--full` shapes,
  * including real Orca `result.message.to_handle = "orca_session_id:<chatId>"`).
  */
@@ -233,6 +376,14 @@ export function extractChatIdFromCliOutput(
   res: CliCommandResult,
   fallbackChatId?: string
 ): ParsedCliSendOutcome {
+  const combinedRaw = `${res.stderr}\n${res.stdout}`
+  if (isSystemScreenReaderOutput(combinedRaw)) {
+    return {
+      ok: false,
+      code: 'system_orca_screen_reader',
+      message: SYSTEM_SCREEN_READER_ERROR_HINT
+    }
+  }
   if (res.timedOut) {
     return { ok: false, code: 'timeout', message: '调用 Orca CLI 超时' }
   }
@@ -317,6 +468,9 @@ export function extractChatIdFromCliOutput(
 export function isStaleOrClosedChatError(failure: { code?: string; message: string }): boolean {
   const code = (failure.code ?? '').trim().toLowerCase()
   const msg = failure.message.trim()
+  if (code === 'system_orca_screen_reader' || isSystemScreenReaderOutput(msg)) {
+    return false
+  }
   if (/there is no bot named\b/i.test(msg)) {
     return false
   }
@@ -339,6 +493,9 @@ export function isStaleOrClosedChatError(failure: { code?: string; message: stri
 
 function formatCliDispatchError(targetBot: string, failure: { code?: string; message: string }): string {
   const msg = failure.message.trim()
+  if (failure.code === 'system_orca_screen_reader' || isSystemScreenReaderOutput(msg)) {
+    return `通过 Orca CLI 派发到 Bot (${targetBot}) 失败：${SYSTEM_SCREEN_READER_ERROR_HINT}`
+  }
   if (/there is no bot named\b/i.test(msg)) {
     return `本机 Orca 未找到名为 "${targetBot}" 的 Bot，请检查插件设置中的 Target Orca Bot 或 Additional Bot Routes。`
   }
@@ -349,10 +506,12 @@ function formatCliDispatchError(targetBot: string, failure: { code?: string; mes
 export interface OrcaCliDispatcherOptions {
   store: BridgeStore
   orcaCommand?: string
+  getOrcaCommand?: () => string | undefined
   senderHandle?: string
   timeoutMs?: number
   runCommand?: CliCommandRunner
   env?: Record<string, string | undefined>
+  existsFn?: (filePath: string) => boolean
   now?: () => number
   log?: (msg: string) => void
 }
@@ -367,10 +526,12 @@ export interface OrcaCliDispatcherOptions {
 export class OrcaCliDispatcher implements BotDispatcher {
   private readonly store: BridgeStore
   private readonly orcaCommand?: string
+  private readonly getOrcaCommand?: () => string | undefined
   private readonly senderHandle: string
   private readonly timeoutMs: number
   private readonly runCommand: CliCommandRunner
   private readonly baseEnv?: Record<string, string | undefined>
+  private readonly existsFn?: (filePath: string) => boolean
   private readonly now: () => number
   private readonly log: (msg: string) => void
   /** Per-conversation dispatch chain so simultaneous messages in a new topic reuse one chat. */
@@ -379,10 +540,12 @@ export class OrcaCliDispatcher implements BotDispatcher {
   constructor(options: OrcaCliDispatcherOptions) {
     this.store = options.store
     this.orcaCommand = options.orcaCommand
+    this.getOrcaCommand = options.getOrcaCommand
     this.senderHandle = options.senderHandle?.trim() || DEFAULT_CLI_SENDER_HANDLE
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS
     this.runCommand = options.runCommand ?? defaultRunCliCommand
     this.baseEnv = options.env
+    this.existsFn = options.existsFn
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
   }
@@ -505,8 +668,18 @@ export class OrcaCliDispatcher implements BotDispatcher {
     aliasKeys?: readonly string[]
   ): Promise<BotDispatchResult> {
     await this.store.load()
-    const env = buildCleanCliEnv(this.baseEnv ?? process.env)
-    const command = this.orcaCommand?.trim() || resolveOrcaCliCommand(this.baseEnv ?? process.env)
+    const rawEnv = this.baseEnv ?? process.env
+    const env = buildCleanCliEnv(rawEnv)
+    const configuredCmd = this.getOrcaCommand?.()?.trim() || this.orcaCommand?.trim()
+    let command: string
+    if (configuredCmd) {
+      command = expandCliCommandPath(configuredCmd, rawEnv)
+      // Prevent `orca-ide` wrapper from handing off away from the explicitly configured CLI binary.
+      delete env.ORCA_CLI_COMMAND
+      delete env.ORCA_CLI_HANDOFF
+    } else {
+      command = resolveOrcaCliCommand(rawEnv, this.existsFn)
+    }
     const subject = buildCliSubject(payload)
     const body = buildCliHandoffBody(payload)
 

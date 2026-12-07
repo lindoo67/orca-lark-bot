@@ -38,6 +38,7 @@ import {
   validateFileDownloadDir,
   validateFileMaxSizeMb,
   validateFileRetentionDays,
+  validateOrcaCliPath,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BridgeSnapshot,
@@ -56,6 +57,8 @@ const secretDraftAtom = atom('secretDraft', '')
 const appIdDraftAtom = atom('appIdDraft', '')
 const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
+const orcaCliPathDraftAtom = atom('orcaCliPathDraft', '')
+const orcaCliPathTouchedAtom = atom<boolean>(false)
 const timeoutDraftAtom = atom('timeoutDraft', '')
 const fileDownloadDirDraftAtom = atom('fileDownloadDirDraft', '')
 const fileDownloadDirTouchedAtom = atom<boolean>(false)
@@ -71,6 +74,9 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(targetBotDraftAtom) && snap.targetBot) {
     set(targetBotDraftAtom, snap.targetBot)
+  }
+  if (!read(orcaCliPathTouchedAtom)) {
+    set(orcaCliPathDraftAtom, snap.orcaCliPath)
   }
   if (!read(timeoutDraftAtom) && snap.requestTimeoutSec) {
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
@@ -154,6 +160,20 @@ async function handleSaveQuickConfig(): Promise<void> {
     }
     requestTimeoutSec = checked.value
   }
+  const currentSnap = read(snapshotAtom)
+  const cliPathTouched = read(orcaCliPathTouchedAtom)
+  let orcaCliPath: string | undefined
+  if (cliPathTouched && currentSnap?.dispatchMode !== 'webhook') {
+    const cliChecked = validateOrcaCliPath(read(orcaCliPathDraftAtom))
+    if (!cliChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: 'Orca CLI Path 需填写可执行文件的绝对路径（如 /home/ubuntu/.local/bin/orca-ide 或 ~/.local/bin/orca-ide），留空则自动探测。'
+      })
+      return
+    }
+    orcaCliPath = cliChecked.value
+  }
   await runAction('saveConfig', async () => {
     const patch: SettingsPatch = {}
     const appId = read(appIdDraftAtom).trim()
@@ -162,10 +182,13 @@ async function handleSaveQuickConfig(): Promise<void> {
     if (appId) patch.appId = appId
     if (targetBot) patch.targetBot = targetBot
     if (webhookUrl) patch.webhookUrl = webhookUrl
+    if (orcaCliPath !== undefined) patch.orcaCliPath = orcaCliPath
     if (requestTimeoutSec !== undefined) patch.requestTimeoutSec = requestTimeoutSec
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
+    set(orcaCliPathTouchedAtom, false)
+    set(orcaCliPathDraftAtom, snap.orcaCliPath)
     if (webhookUrl) set(webhookDraftAtom, '')
     set(noticeAtom, {
       tone: 'success',
@@ -616,6 +639,8 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
 }
 
 export function setup(ctx: PanelContext): void {
+  set(orcaCliPathTouchedAtom, false)
+  set(fileDownloadDirTouchedAtom, false)
   ctx.subscriptions.push(
     plugin.on('bridge.snapshot', (snap) => {
       set(snapshotAtom, snap)
@@ -1017,9 +1042,22 @@ export default function LarkBotPanel() {
               onChange={(val) => set(webhookDraftAtom, val)}
             />
           ) : (
-            <Text size="xs" muted>
-              当前为 Orca CLI 模式：无需填写 Webhook URL；如需多 Bot 路由，在插件设置 Additional Bot Routes 中直接填写 Bot 名称即可。
-            </Text>
+            <Stack gap="xs">
+              <Input
+                label="Orca CLI Path"
+                placeholder="/home/ubuntu/.local/bin/orca-ide（留空自动探测）"
+                value={read(orcaCliPathDraftAtom)}
+                onChange={(val) => {
+                  set(orcaCliPathTouchedAtom, true)
+                  set(orcaCliPathDraftAtom, val)
+                }}
+              />
+              <Text size="xs" muted>
+                当前为 Orca CLI 模式：无需填写 Webhook URL；可指定 Orca CLI 可执行文件绝对路径（如{' '}
+                <Code>/home/ubuntu/.local/bin/orca-ide</Code>），留空则自动探测本机 Orca CLI（避开系统{' '}
+                <Code>/usr/bin/orca</Code> 屏幕阅读器）；多 Bot 路由在 Additional Bot Routes 中直接填 Bot 名即可。
+              </Text>
+            </Stack>
           )}
           <Input
             label="Request Timeout (s)"

@@ -1,13 +1,18 @@
-import { writeFile, unlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, mkdir, rm, unlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  buildCleanCliEnv,
   buildCliHandoffBody,
   buildCliSubject,
+  extractChatIdFromCliOutput,
+  isExecutableFile,
   isStaleOrClosedChatError,
+  isSystemScreenReaderOutput,
   OrcaCliDispatcher,
   resolveOrcaCliCommand,
+  STRIPPED_ORCA_ENV_KEYS,
   type CliCommandRequest,
   type CliCommandResult
 } from './bot/cli-dispatcher'
@@ -687,4 +692,264 @@ test('real subprocess stdin (--body-file -), env sanitization, bot chats fallbac
     isStaleOrClosedChatError({ code: 'runtime_error', message: 'There is no bot named Foo on this computer.' }),
     false
   )
+})
+
+test('resolveOrcaCliCommand avoids /usr/bin/orca screen reader via priority chain, clean env preserves ORCA_USER_DATA_PATH, orcaCliPath setting overrides CLI binary, and screen-reader output yields clear Chinese guidance', async () => {
+  const fakeHome = '/home/testuser'
+
+  // 1. Priority 1 & 2: ORCA_CLI_COMMAND beats ORCA_CLI_BIN_DIR and filesystem probes.
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        ORCA_CLI_COMMAND: '/explicit/bin/orca-cli',
+        ORCA_CLI_BIN_DIR: '/explicit/dir',
+        ORCA_USER_DATA_PATH: '/explicit/userdata'
+      },
+      () => true,
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/explicit/bin/orca-cli'
+  )
+  assert.equal(
+    resolveOrcaCliCommand(
+      { HOME: fakeHome, ORCA_CLI_COMMAND: '~/.local/bin/orca-ide' },
+      () => false,
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/home/testuser/.local/bin/orca-ide'
+  )
+  assert.equal(
+    resolveOrcaCliCommand(
+      { ORCA_CLI_BIN_DIR: '/opt/orca/bin' },
+      () => false,
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/opt/orca/bin/orca'
+  )
+  assert.equal(
+    resolveOrcaCliCommand(
+      { ORCA_CLI_BIN_DIR: '/opt/orca/bin' },
+      () => false,
+      { platform: 'win32', homeDir: 'C:\\Users\\test' }
+    ),
+    '/opt/orca/bin/orca.cmd'
+  )
+
+  // 2. Priority 3: Linux shim under ORCA_USER_DATA_PATH or default ~/.config/orca.
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        ORCA_USER_DATA_PATH: '/custom/orca-data',
+        GSETTINGS_SCHEMA_DIR: '/tmp/.mount_orca-abc123/usr/share/glib-2.0/schemas'
+      },
+      (p) =>
+        p === '/custom/orca-data/linux-orca-cli-shim/orca' ||
+        p === '/tmp/.mount_orca-abc123/resources/bin/orca-ide',
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/custom/orca-data/linux-orca-cli-shim/orca'
+  )
+  const realDefaultShim = join(homedir(), '.config', 'orca', 'linux-orca-cli-shim', 'orca')
+  assert.equal(
+    resolveOrcaCliCommand({}, (p) => p === realDefaultShim, { platform: 'linux' }),
+    realDefaultShim
+  )
+
+  // 3. Priority 4: Linux AppImage mount /tmp/.mount_orca-*/resources/bin/orca-ide via GSETTINGS_SCHEMA_DIR / XDG_DATA_DIRS / PATH.
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        GSETTINGS_SCHEMA_DIR: '/tmp/.mount_orca-stale11/usr/share/glib-2.0/schemas',
+        XDG_DATA_DIRS: '/usr/share/gnome:/tmp/.mount_orca-live22/usr/share/:/usr/share'
+      },
+      (p) => p === '/tmp/.mount_orca-live22/resources/bin/orca-ide',
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/tmp/.mount_orca-live22/resources/bin/orca-ide'
+  )
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        PATH: '/home/testuser/.local/bin:/tmp/.mount_orca-path33:/usr/bin'
+      },
+      (p) =>
+        p === '/tmp/.mount_orca-path33/resources/bin/orca-ide' ||
+        p === '/home/testuser/.local/bin/orca-ide',
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/tmp/.mount_orca-path33/resources/bin/orca-ide'
+  )
+
+  // 4. Priority 5: macOS /Applications/Orca.app/Contents/Resources/bin/orca-ide.
+  assert.equal(
+    resolveOrcaCliCommand(
+      { HOME: '/Users/macuser' },
+      (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca-ide',
+      { platform: 'darwin', homeDir: '/Users/macuser' }
+    ),
+    '/Applications/Orca.app/Contents/Resources/bin/orca-ide'
+  )
+
+  // 5. Priority 6: ~/.local/bin/orca-ide, then final fallback 'orca'.
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        GSETTINGS_SCHEMA_DIR: '/tmp/.mount_orca-gone/usr/share/glib-2.0/schemas'
+      },
+      (p) => p === '/home/testuser/.local/bin/orca-ide',
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    '/home/testuser/.local/bin/orca-ide'
+  )
+  assert.equal(
+    resolveOrcaCliCommand(
+      {
+        HOME: fakeHome,
+        GSETTINGS_SCHEMA_DIR: '/tmp/.mount_orca-gone/usr/share/glib-2.0/schemas'
+      },
+      () => false,
+      { platform: 'linux', homeDir: fakeHome }
+    ),
+    'orca'
+  )
+
+  // 6. Real filesystem `isExecutableFile` checks (executable file vs non-executable file vs directory).
+  const probeDir = join(tmpdir(), `orca-cli-probe-${process.pid}-${Date.now()}`)
+  const execFile = join(probeDir, 'orca-exec')
+  const nonExecFile = join(probeDir, 'orca-noexec')
+  await mkdir(probeDir, { recursive: true })
+  try {
+    await writeFile(execFile, '#!/bin/sh\nexit 0\n', { encoding: 'utf8', mode: 0o755 })
+    await chmod(execFile, 0o755)
+    await writeFile(nonExecFile, '#!/bin/sh\nexit 0\n', { encoding: 'utf8', mode: 0o644 })
+    await chmod(nonExecFile, 0o644)
+    assert.equal(isExecutableFile(execFile), true)
+    assert.equal(isExecutableFile(nonExecFile), false)
+    assert.equal(isExecutableFile(probeDir), false)
+    assert.equal(isExecutableFile(join(probeDir, 'missing')), false)
+  } finally {
+    await rm(probeDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+
+  // 7. STRIPPED_ORCA_ENV_KEYS strips session/agent markers while keeping ORCA_USER_DATA_PATH.
+  assert.ok(STRIPPED_ORCA_ENV_KEYS.includes('ORCA_SESSION_ID'))
+  assert.ok(STRIPPED_ORCA_ENV_KEYS.includes('ORCA_STRUCTURED_SESSION'))
+  assert.ok(STRIPPED_ORCA_ENV_KEYS.includes('ORCA_AGENT_SESSION_ID'))
+  const cleanedEnv = buildCleanCliEnv({
+    PATH: '/usr/bin',
+    ORCA_USER_DATA_PATH: '/home/testuser/.config/orca',
+    ORCA_SESSION_ID: 'sess_123',
+    ORCA_STRUCTURED_SESSION: '1',
+    ORCA_AGENT_SESSION_ID: 'agent_456',
+    ORCA_AGENT_SESSION_TOOL_TOKEN: 'tok_789',
+    ORCA_SHARED_TOOL_PROCESS_PROVIDER: 'antigravity',
+    ORCA_BOT_TOOLS_TOKEN: 'bot_tok',
+    ORCA_MCP_TOKEN: 'mcp_tok',
+    ORCA_TERMINAL_HANDLE: 'term_1'
+  })
+  assert.equal(cleanedEnv.ORCA_USER_DATA_PATH, '/home/testuser/.config/orca')
+  assert.equal(cleanedEnv.ORCA_SESSION_ID, undefined)
+  assert.equal(cleanedEnv.ORCA_STRUCTURED_SESSION, undefined)
+  assert.equal(cleanedEnv.ORCA_AGENT_SESSION_ID, undefined)
+  assert.equal(cleanedEnv.ORCA_AGENT_SESSION_TOOL_TOKEN, undefined)
+  assert.equal(cleanedEnv.ORCA_SHARED_TOOL_PROCESS_PROVIDER, undefined)
+  assert.equal(cleanedEnv.ORCA_BOT_TOOLS_TOKEN, undefined)
+  assert.equal(cleanedEnv.ORCA_MCP_TOKEN, undefined)
+  assert.equal(cleanedEnv.ORCA_TERMINAL_HANDLE, undefined)
+
+  // 8. Plugin setting `orcaCliPath` overrides CLI executable live, and GNOME Screen Reader output
+  //    produces a clear Chinese hint without mistaking it for a closed chat.
+  const screenReaderStdout =
+    'The following are not valid: orchestration send --environment local --from lark-bot-bridge\nCannot start the screen reader because it cannot connect to the Desktop.\n'
+  assert.equal(isSystemScreenReaderOutput(screenReaderStdout), true)
+  const parsedSr = extractChatIdFromCliOutput({
+    exitCode: 1,
+    signal: null,
+    stdout: screenReaderStdout,
+    stderr: ''
+  })
+  assert.equal(parsedSr.ok, false)
+  if (!parsedSr.ok) {
+    assert.equal(parsedSr.code, 'system_orca_screen_reader')
+    assert.match(parsedSr.message, /屏幕阅读器/)
+    assert.match(parsedSr.message, /Orca CLI Path/)
+    assert.equal(isStaleOrClosedChatError(parsedSr), false)
+  }
+
+  const seenCommands: string[] = []
+  let simulateScreenReader = false
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    startCallbackServer: false,
+    now: () => NOW,
+    runCliCommand: async (req) => {
+      seenCommands.push(req.command)
+      if (simulateScreenReader) {
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: screenReaderStdout,
+          stderr: ''
+        }
+      }
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: makeOrcaSendFullJson({ chatId: 'chat_custom_bin_1', messageId: 'msg_custom_1' }),
+        stderr: ''
+      }
+    }
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'Relay',
+      dispatchMode: 'orca-cli',
+      orcaCliPath: '/home/ubuntu/.local/bin/orca-ide',
+      autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_owner_1',
+        ownerDmChatId: 'oc_dm_owner',
+        pairedAt: NOW - 1000
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()!
+  const snapInit = await worker.request('bridge.getSnapshot')
+  assert.equal(snapInit.orcaCliPath, '/home/ubuntu/.local/bin/orca-ide')
+
+  // Rejects relative or directory-like orcaCliPath patches.
+  await assert.rejects(worker.request('bridge.updateSettings', { orcaCliPath: 'orca' }))
+  await assert.rejects(worker.request('bridge.updateSettings', { orcaCliPath: '/home/ubuntu/.local/bin/' }))
+  await assert.rejects(worker.request('bridge.updateSettings', { orcaCliPath: '/home/ubuntu/../bin/orca-ide' }))
+
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_custom_bin_1', text: '测试自定义 CLI 路径' }))
+  assert.deepEqual(seenCommands, ['/home/ubuntu/.local/bin/orca-ide'])
+
+  // Update `orcaCliPath` with `~/` prefix and simulate hitting `/usr/bin/orca` screen reader.
+  const snapUpdated = await worker.request('bridge.updateSettings', { orcaCliPath: '~/.local/bin/orca-ide' })
+  assert.equal(snapUpdated.orcaCliPath, '~/.local/bin/orca-ide')
+  simulateScreenReader = true
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_sr_err_1', text: '触发读屏器报错提示' }))
+  assert.equal(seenCommands.length, 2)
+  assert.equal(seenCommands[1], join(homedir(), '.local', 'bin', 'orca-ide'))
+  const failedSrReq = ctrl.store.listRequests().find((r) => r.messageId === 'om_sr_err_1')
+  assert.equal(failedSrReq?.outcome, 'failed')
+  assert.match(failedSrReq?.errorMessage ?? '', /系统屏幕阅读器/)
+  assert.match(failedSrReq?.errorMessage ?? '', /Orca CLI Path/)
+
+  await worker.deactivate()
 })

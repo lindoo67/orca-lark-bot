@@ -244,6 +244,7 @@ export class BridgeEngine {
       connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
       targetBot: defaultRoute.name,
       dispatchMode: settings.dispatchMode,
+      orcaCliPath: settings.orcaCliPath,
       appId: settings.appId,
       domain: settings.domain,
       hasAppSecret: this.hasAppSecret(),

@@ -41,6 +41,7 @@ import {
   validateFileDownloadDir,
   validateFileMaxSizeMb,
   validateFileRetentionDays,
+  validateOrcaCliPath,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BridgeSettings,
@@ -128,11 +129,13 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
   const transportMode: TransportMode =
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
   const rawDir = validateFileDownloadDir(readString(raw, 'fileDownloadDir', ''))
+  const rawCliPath = validateOrcaCliPath(readString(raw, 'orcaCliPath', ''))
   return {
     appId: readString(raw, 'appId', '').trim(),
     domain: readString(raw, 'domain', 'https://open.feishu.cn').trim() || 'https://open.feishu.cn',
     targetBot: readString(raw, 'targetBot', 'MyBot').trim() || 'MyBot',
     dispatchMode: isDispatchMode(raw.dispatchMode) ? raw.dispatchMode : 'orca-cli',
+    orcaCliPath: rawCliPath.ok ? rawCliPath.value : '',
     webhookUrl: readString(raw, 'webhookUrl', '').trim(),
     botRoutes: readString(raw, 'botRoutes', ''),
     allowedChatIds: readString(raw, 'allowedChatIds', ''),
@@ -224,6 +227,7 @@ export class BridgeWorkerController {
     })
     const cliDispatcher = new OrcaCliDispatcher({
       store: this.store,
+      getOrcaCommand: () => this.settings.orcaCliPath,
       runCommand: overrides?.runCliCommand,
       now: overrides?.now,
       log: (msg) => this.orca.log(msg)
@@ -676,6 +680,12 @@ export class BridgeWorkerController {
     if (patch.dispatchMode !== undefined && !isDispatchMode(patch.dispatchMode)) {
       throw new Error('dispatchMode must be "orca-cli" or "webhook"')
     }
+    let orcaCliPath: string | undefined
+    if (patch.orcaCliPath !== undefined) {
+      const checked = validateOrcaCliPath(patch.orcaCliPath)
+      if (!checked.ok) throw new Error(checked.error)
+      orcaCliPath = checked.value
+    }
     if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
       throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
     }
@@ -722,6 +732,9 @@ export class BridgeWorkerController {
       }
       if (patch.dispatchMode !== undefined) {
         await this.orca.settings.set('dispatchMode', patch.dispatchMode)
+      }
+      if (orcaCliPath !== undefined) {
+        await this.orca.settings.set('orcaCliPath', orcaCliPath)
       }
       if (patch.groupReplyMode !== undefined) {
         await this.orca.settings.set('groupReplyMode', patch.groupReplyMode)

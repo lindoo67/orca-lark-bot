@@ -97,6 +97,14 @@
         ]
       },
       {
+        "key": "orcaCliPath",
+        "title": "Orca CLI Executable Path",
+        "description": "Used in Orca CLI mode. Optional absolute path to the Orca CLI binary (for example /home/ubuntu/.local/bin/orca-ide or ~/.config/orca/linux-orca-cli-shim/orca). Leave empty to auto-detect and avoid Ubuntu's /usr/bin/orca screen reader.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/home/ubuntu/.local/bin/orca-ide"
+      },
+      {
         "key": "webhookUrl",
         "title": "Orca Bot Webhook URL",
         "description": "Not required in Orca CLI mode. In Webhook mode, paste the default Webhook URL copied from the target Bot's webhook.call automation card in Orca.",

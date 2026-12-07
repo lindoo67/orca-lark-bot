@@ -69,6 +69,26 @@ declare module 'node:http' {
   ): Server
 }
 
+declare module 'node:fs' {
+  export const constants: {
+    readonly F_OK: number
+    readonly R_OK: number
+    readonly W_OK: number
+    readonly X_OK: number
+  }
+  export interface Stats {
+    isFile(): boolean
+    isDirectory(): boolean
+    isSymbolicLink(): boolean
+    readonly mode: number
+    readonly size: number
+    readonly mtimeMs: number
+  }
+  export function accessSync(path: string, mode?: number): void
+  export function statSync(path: string): Stats
+  export function existsSync(path: string): boolean
+}
+
 declare module 'node:fs/promises' {
   export interface Stats {
     isFile(): boolean

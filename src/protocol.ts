@@ -8,6 +8,7 @@ export type SettingsPatch = Partial<
     | 'domain'
     | 'targetBot'
     | 'dispatchMode'
+    | 'orcaCliPath'
     | 'webhookUrl'
     | 'botRoutes'
     | 'allowedChatIds'
