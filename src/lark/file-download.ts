@@ -589,16 +589,7 @@ function redactErrorDetail(raw: string): string {
     .slice(0, 120)
 }
 
-/** Maps transport / HTTP / filesystem failures to concise Chinese user-facing degradation hints. */
-export function classifyDownloadError(err: unknown, maxBytes: number): string {
-  if (err instanceof ResourceTooLargeError) {
-    const limitLabel = formatFileSize(err.maxBytes)
-    if (err.actualBytes !== undefined) {
-      return `文件大小 (${formatFileSize(err.actualBytes)}) 超过单文件上限 (${limitLabel})`
-    }
-    return `文件大小超过单文件上限 (${limitLabel})`
-  }
-
+function extractFeishuErrorMeta(err: unknown): { feishuCode?: number; httpStatus?: number; rawMsg: string } {
   const feishuCode =
     err instanceof FeishuResourceError
       ? err.feishuCode
@@ -611,7 +602,31 @@ export function classifyDownloadError(err: unknown, maxBytes: number): string {
       : typeof (err as { httpStatus?: unknown })?.httpStatus === 'number'
         ? (err as { httpStatus: number }).httpStatus
         : undefined
-  const rawMsg = err instanceof Error ? err.message : String(err)
+  return { feishuCode, httpStatus, rawMsg: err instanceof Error ? err.message : String(err) }
+}
+
+function isServerOversizedError(err: unknown): boolean {
+  const { feishuCode, httpStatus, rawMsg } = extractFeishuErrorMeta(err)
+  return (
+    feishuCode === 234037 ||
+    feishuCode === 234001 ||
+    feishuCode === 234006 ||
+    httpStatus === 413 ||
+    /exceed.*100\s*mb|file.*too\s*large|Downloaded file size exceeds limit/i.test(rawMsg)
+  )
+}
+
+/** Maps transport / HTTP / filesystem failures to concise Chinese user-facing degradation hints. */
+export function classifyDownloadError(err: unknown, maxBytes: number): string {
+  if (err instanceof ResourceTooLargeError) {
+    const limitLabel = formatFileSize(err.maxBytes)
+    if (err.actualBytes !== undefined) {
+      return `文件大小 (${formatFileSize(err.actualBytes)}) 超过单文件上限 (${limitLabel})`
+    }
+    return `文件大小超过单文件上限 (${limitLabel})`
+  }
+
+  const { feishuCode, httpStatus, rawMsg } = extractFeishuErrorMeta(err)
 
   if (
     err instanceof Error &&
@@ -639,13 +654,10 @@ export function classifyDownloadError(err: unknown, maxBytes: number): string {
     return '飞书接口暂不支持下载该消息中的资源 (code=234043)'
   }
 
-  if (
-    feishuCode === 234001 ||
-    feishuCode === 234006 ||
-    httpStatus === 413 ||
-    /exceed.*100\s*mb|file.*too\s*large/i.test(rawMsg)
-  ) {
-    return `文件超过大小上限 (${formatFileSize(maxBytes)})`
+  if (isServerOversizedError(err)) {
+    return feishuCode === 234037
+      ? '文件超过飞书 IM 下载大小上限 (code=234037)'
+      : `文件超过大小上限 (${formatFileSize(maxBytes)})`
   }
 
   if (
@@ -1205,11 +1217,17 @@ async function downloadAndSaveResourceCore(
         err instanceof Error ? err.message : String(err)
       )}`
     )
+    const oversized =
+      err instanceof ResourceTooLargeError
+        ? { actualBytes: err.actualBytes, maxBytes: err.maxBytes }
+        : isServerOversizedError(err)
+          ? { maxBytes }
+          : undefined
     return {
       ok: false,
       fileName: displayHint,
       reason,
-      ...(err instanceof ResourceTooLargeError ? { oversized: { actualBytes: err.actualBytes, maxBytes: err.maxBytes } } : {}),
+      ...(oversized ? { oversized } : {}),
       kindLabel: resource.kindLabel
     }
   } finally {

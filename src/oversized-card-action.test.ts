@@ -261,3 +261,35 @@ test('Node SDK rejects stalled durable card acceptance within three seconds for 
     assert.ok(elapsed >= 2700 && elapsed < 3000, `SDK acceptance elapsed ${elapsed} ms`)
   } finally { await transport.stop() }
 })
+
+test('Feishu IM server code=234037 (size limit exceeded) triggers awaiting_input pause card', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oversized-234037-'))
+  const data = new Map<string, JsonValue>()
+  const store = new BridgeStore({ get: async (k) => data.get(k) ?? null, set: async (k, v) => { data.set(k, v) }, delete: async (k) => { data.delete(k) } })
+  await store.saveOwnerState({ ownerOpenId: 'owner' })
+  const settings = parseSettings({ appId: 'app', targetBot: 'Bot', dispatchMode: 'webhook', webhookUrl: 'https://orca.local/hook', fileDownloadDir: dir, fileMaxSizeMb: 100 })
+  const transport = new MockLarkTransport()
+  transport.resourceLookup.set(
+    'fk_166mb',
+    new FeishuResourceError('Feishu resource GET failed (HTTP 400, code=234037): Downloaded file size exceeds limit.', { httpStatus: 400, feishuCode: 234037 })
+  )
+  const dispatched: string[] = []
+  const engine = new BridgeEngine({ store, getSettings: () => settings, hasAppSecret: () => true, getTransport: () => transport,
+    getConnectionSnapshot: () => transport.getStatus(), getDispatcher: () => ({ dispatch: async (p) => { dispatched.push(p.text); return { accepted: true, attempts: 1 } } }) })
+  try {
+    await engine.initialize()
+    await transport.start((m) => engine.acceptIncomingMessage(m), undefined, (a) => engine.handleCardAction(a))
+    await transport.simulateIncoming({
+      messageId: 'om_234037', chatId: 'chat', chatType: 'p2p', senderOpenId: 'owner', senderType: 'user',
+      messageType: 'file', text: '分析大文件', mentions: [], createTimeMs: Date.now(),
+      rawContent: JSON.stringify({ file_key: 'fk_166mb', file_name: 'huge_166mb.log' })
+    })
+    const req = store.listRequests()[0]
+    assert.equal(req.status, 'awaiting_input')
+    assert.equal(req.oversizedFiles?.[0]?.fileName, 'huge_166mb.log')
+    assert.equal(dispatched.length, 0)
+  } finally {
+    engine.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
