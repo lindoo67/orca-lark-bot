@@ -328,6 +328,8 @@ export interface ConversationBinding {
 
 /** Persisted per-topic Orca Chat reuse mapping (`conversationKey -> { chatId, botName, updatedAt }`). */
 export interface OrcaChatSession {
+  lastSyncedCreateTimeMs?: number
+  lastSyncedMessageId?: string
   chatId: string
   botName: string
   updatedAt: number

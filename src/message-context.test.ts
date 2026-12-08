@@ -317,6 +317,30 @@ test('FeishuDirectTransport getMessage / sendCard call the IM v1 REST endpoints 
 
   nextBody = { code: 230027, msg: 'Lack of necessary permissions' }
   await assert.rejects(transport.getMessage('om_1'), /230027/)
+  await assert.rejects(transport.listThreadMessages({ threadId: 't' }), /230027/)
+  try {
+    await transport.listThreadMessages({ threadId: 'private-thread-id', pageToken: 'private-page-token' })
+    assert.fail('permission error must propagate')
+  } catch (err) {
+    assert.match(String(err), /230027/)
+    assert.ok(!String(err).includes('private-thread-id'))
+    assert.ok(!String(err).includes('private-page-token'))
+    assert.ok(!String(err).includes('container_id='))
+  }
+  nextBody = { code: 0, data: { items: [{ message_id: 'root', root_id: 'r', parent_id: 'p', thread_id: 't', chat_id: 'c' }], has_more: true, page_token: 'next' } }
+  const listed = await transport.listThreadMessages({ threadId: 't &x', pageSize: 100, pageToken: 'a+b' })
+  assert.equal(listed.items[0].rootId, 'r')
+  assert.equal(listed.items[0].parentId, 'p')
+  assert.equal(listed.items[0].threadId, 't')
+  assert.equal(listed.items[0].chatId, 'c')
+  assert.equal(listed.hasMore, true)
+  assert.equal(listed.pageToken, 'next')
+  const query = new URL(calls.at(-1)!.url).searchParams
+  assert.equal(query.get('container_id_type'), 'thread')
+  assert.equal(query.get('container_id'), 't &x')
+  assert.equal(query.get('sort_type'), 'ByCreateTimeDesc')
+  assert.equal(query.get('page_size'), '50')
+  assert.equal(query.get('page_token'), 'a+b')
 })
 
 test('FeishuNodeSdkTransport getMessage / sendCard map to bounded IM v1 requests and throw on business errors', async () => {
@@ -352,4 +376,95 @@ test('FeishuNodeSdkTransport getMessage / sendCard map to bounded IM v1 requests
 
   res = { code: 230027, msg: 'no permission' }
   await assert.rejects(transport.getMessage('om_q'), /230027/)
+  await assert.rejects(transport.listThreadMessages({ threadId: 't' }), /230027/)
+  res = { code: 0, data: { items: [], has_more: false } }
+  const signal = new AbortController().signal
+  assert.deepEqual(await transport.listThreadMessages({ threadId: 't', pageSize: -1, pageToken: 'next', signal }), { items: [], hasMore: false, pageToken: undefined })
+  assert.deepEqual(calls.at(-1), { method: 'GET', url: '/open-apis/im/v1/messages', params: { container_id_type: 'thread', container_id: 't', sort_type: 'ByCreateTimeDesc', page_size: 1, page_token: 'next' }, signal, timeout: 10_000 })
+})
+
+test('thread window retains root and parent plus newest 20, filters concurrent cards, and deduplicates quotes', async () => {
+  const transport = new MockLarkTransport()
+  const messages = Array.from({ length: 30 }, (_, i) => item({ messageId: `m${i}`, createTimeMs: i }))
+  transport.threadLookup.set('t', { items: [...messages, item({ messageId: 'card', createTimeMs: 30 }), item({ messageId: 'future', createTimeMs: 32 })], hasMore: false })
+  const msg = incoming({ messageId: 'trigger', threadId: 't', rootId: 'm0', parentId: 'm5', createTimeMs: 31 })
+  const ctx = await buildMessageContext({ transport, msg, excludeMessageIds: new Set(['card']) })
+  assert.match(ctx.thread!, /更早话题消息已省略/)
+  assert.match(ctx.thread!, /m0\n/)
+  assert.match(ctx.thread!, /当前回复引用.*m5/)
+  assert.ok(!ctx.thread!.includes(': m6\n'))
+  assert.ok(!ctx.thread!.includes('future'))
+  assert.ok(!ctx.thread!.includes('card'))
+  assert.equal(ctx.quoted, undefined)
+  assert.deepEqual(transport.getMessageCalls, [])
+  assert.ok(ctx.thread!.indexOf(': m10') < ctx.thread!.indexOf(': m29'))
+  const prompt = composePromptWithContext('/Flex analyze', ctx, false)
+  assert.ok(prompt.indexOf('[Thread history]') < prompt.indexOf(UNTRUSTED_CONTEXT_CLOSE))
+  assert.ok(prompt.endsWith('/Flex analyze'))
+  const rootQuote = await buildMessageContext({ transport, msg: { ...msg, parentId: 'm0' } })
+  assert.equal(rootQuote.quoted, undefined)
+})
+
+test('thread root outside the 100-item list window is fetched and pinned, while outside parent stays quoted', async () => {
+  const transport = new MockLarkTransport()
+  const messages = Array.from({ length: 100 }, (_, i) => item({ messageId: `reply-${i}`, createTimeMs: i + 10 }))
+  transport.threadLookup.set('t', { items: messages.slice(50).reverse(), hasMore: true, pageToken: 'page2' })
+  transport.threadLookup.set('page2', { items: messages.slice(0, 50).reverse(), hasMore: true, pageToken: 'page3' })
+  transport.messageLookup.set('root', [item({ messageId: 'root', createTimeMs: 1, content: text('pinned root') })])
+  transport.messageLookup.set('parent', [item({ messageId: 'parent', createTimeMs: 2, content: text('outside explicit parent') })])
+  const msg = incoming({ threadId: 't', rootId: 'root', parentId: 'parent', createTimeMs: 200 })
+  const ctx = await buildMessageContext({ transport, msg })
+  assert.equal(transport.listThreadCalls.length, 2)
+  assert.deepEqual(transport.getMessageCalls, ['root', 'parent'])
+  assert.match(ctx.thread!, /pinned root/)
+  assert.match(ctx.thread!, /reply-99/)
+  assert.ok(ctx.thread!.indexOf('pinned root') < ctx.thread!.indexOf('reply-80'))
+  assert.match(ctx.quoted!, /outside explicit parent/)
+  assert.ok(!ctx.thread!.includes('outside explicit parent'))
+  const incremental = await buildMessageContext({ transport, msg, threadSinceCreateTimeMs: 5, threadSinceMessageId: 'old' })
+  assert.ok(!incremental.thread!.includes('pinned root'))
+})
+
+test('incremental thread history includes same-ms peers but excludes the synced id, and keeps early quotes', async () => {
+  const transport = new MockLarkTransport()
+  transport.threadLookup.set('t', { items: [item({ messageId: 'old', createTimeMs: 1 }), item({ messageId: 'synced', createTimeMs: 2 }), item({ messageId: 'peer', createTimeMs: 2 })], hasMore: false })
+  transport.messageLookup.set('old', [item({ messageId: 'old', createTimeMs: 1 })])
+  const msg = incoming({ threadId: 't', parentId: 'old', createTimeMs: 3 })
+  const ctx = await buildMessageContext({ transport, msg, threadSinceCreateTimeMs: 2, threadSinceMessageId: 'synced' })
+  assert.match(ctx.thread!, /peer/)
+  assert.ok(!ctx.thread!.includes('synced'))
+  assert.match(ctx.quoted!, /old/)
+  const empty = await buildMessageContext({ transport, msg, threadSinceCreateTimeMs: 3 })
+  assert.equal(empty.thread, undefined)
+})
+
+test('thread pagination is capped, missing or repeated cursors stop, and failure or timeout preserves quoted fallback', async () => {
+  for (const token of [undefined, 't', 'next']) {
+    const transport = new MockLarkTransport()
+    const page = { items: [item({ messageId: 'one' })], hasMore: true, pageToken: token }
+    transport.threadLookup.set('t', page)
+    transport.threadLookup.set('next', page)
+    const ctx = await buildMessageContext({ transport, msg: incoming({ threadId: 't' }) })
+    assert.ok(transport.listThreadCalls.length <= 2)
+    assert.match(ctx.thread!, /省略/)
+  }
+  for (const failure of [new Error('permission denied'), async () => new Promise<never>(() => {})]) {
+    const transport = new MockLarkTransport()
+    transport.threadLookup.set('t', failure)
+    transport.messageLookup.set('p', [item({ messageId: 'p', content: text('fallback') })])
+    const ctx = await buildMessageContext({ transport, msg: incoming({ threadId: 't', parentId: 'p' }), timeoutMs: 80 })
+    assert.match(ctx.quoted!, /fallback/)
+    assert.match(ctx.thread!, /省略/)
+  }
+})
+
+test('thread summaries do not expand forwarded trees; quoted merge_forward still expands', async () => {
+  const transport = new MockLarkTransport()
+  const forward = item({ messageId: 'f', msgType: 'merge_forward' })
+  transport.threadLookup.set('t', { items: [forward], hasMore: false })
+  transport.messageLookup.set('f', [forward, item({ messageId: 'child', upperMessageId: 'f', content: text('forward child') })])
+  const ctx = await buildMessageContext({ transport, msg: incoming({ threadId: 't', parentId: 'f' }) })
+  assert.match(ctx.thread!, /合并转发聊天记录/)
+  assert.ok(!ctx.thread!.includes('forward child'))
+  assert.match(ctx.quoted!, /forward child/)
 })

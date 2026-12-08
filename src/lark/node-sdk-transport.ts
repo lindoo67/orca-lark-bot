@@ -10,6 +10,8 @@ import type {
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkThreadListParams,
+  LarkThreadListResult,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkResourceDownloadParams,
@@ -93,7 +95,7 @@ interface SdkClientOptions {
 interface SdkRequest {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   url: string
-  params?: Record<string, string>
+  params?: Record<string, string | number>
   data?: Record<string, unknown>
   timeout: number
   signal?: AbortSignal
@@ -404,6 +406,20 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
+  }
+
+  async listThreadMessages(input: LarkThreadListParams): Promise<LarkThreadListResult> {
+    input.signal?.throwIfAborted()
+    const params: Record<string, string | number> = {
+      container_id_type: 'thread', container_id: input.threadId,
+      sort_type: input.sortType ?? 'ByCreateTimeDesc',
+      page_size: Math.min(50, Math.max(1, Math.floor(Number.isFinite(input.pageSize) ? input.pageSize! : 50)))
+    }
+    if (input.pageToken) params.page_token = input.pageToken
+    const res = await this.call<{ items?: unknown; has_more?: boolean; page_token?: string }>('im.message.list', {
+      method: 'GET', url: '/open-apis/im/v1/messages', params, signal: input.signal
+    })
+    return { items: parseRawMessageItems(res.data?.items), hasMore: res.data?.has_more === true, pageToken: res.data?.page_token }
   }
 
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {

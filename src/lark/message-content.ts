@@ -169,6 +169,10 @@ interface RawMessageItem {
   msg_type?: string
   create_time?: string
   deleted?: boolean
+  root_id?: string
+  parent_id?: string
+  thread_id?: string
+  chat_id?: string
   upper_message_id?: string
   sender?: { id?: string; sender_type?: string }
   body?: { content?: string }
@@ -191,6 +195,10 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
       createTimeMs: Number.isFinite(created) ? created : 0,
       senderId: raw.sender?.id || undefined,
       senderType: raw.sender?.sender_type || undefined,
+      ...Object.fromEntries(['root', 'parent', 'thread', 'chat'].flatMap((key) => {
+        const value = entry[`${key}_id`]
+        return typeof value === 'string' && value ? [[`${key}Id`, value]] : []
+      })),
       upperMessageId: raw.upper_message_id || undefined,
       deleted: raw.deleted === true || undefined,
       mentions: (raw.mentions ?? []).map((m) => ({

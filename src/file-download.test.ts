@@ -40,6 +40,7 @@ import {
 import {
   BARE_FORWARD_TASK,
   buildMessageContext,
+  composePromptWithContext,
   OWNER_REQUEST_HEADER,
   UNTRUSTED_CONTEXT_CLOSE,
   UNTRUSTED_CONTEXT_OPEN
@@ -66,6 +67,77 @@ import {
 
 const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
 const tempDirs: string[] = []
+
+test('root and middle attachments plus reply text reach the final Flex prompt together', async () => {
+  const dir = await createTempDir()
+  const transport = new MockLarkTransport()
+  transport.threadLookup.set('t', { items: [
+    { messageId: 'root', msgType: 'file', content: '{"file_key":"root","file_name":"root.txt"}', createTimeMs: 1 },
+    { messageId: 'middle-text', msgType: 'text', content: '{"text":"middle explanation"}', createTimeMs: 2 },
+    { messageId: 'middle-file', msgType: 'file', content: '{"file_key":"middle","file_name":"middle.txt"}', createTimeMs: 3 },
+    { messageId: 'deleted', msgType: 'file', content: '{"file_key":"deleted"}', createTimeMs: 4, deleted: true }
+  ], hasMore: false })
+  transport.resourceLookup.set('root', 'root data')
+  transport.resourceLookup.set('middle', 'middle data')
+  const downloader = createRequestResourceDownloader({ transport, config: normalizeFileDownloadConfig({ fileDownloadEnabled: true, fileDownloadDir: dir }) })
+  const ctx = await buildMessageContext({ transport, downloader, msg: incomingMsg({ messageId: 'trigger', threadId: 't', rootId: 'root', parentId: 'root', createTimeMs: 5 }) })
+  const prompt = composePromptWithContext('/Flex analyze both files', ctx, false)
+  assert.match(prompt, /middle explanation/)
+  assert.match(prompt, /本地只读路径: .*root.txt/)
+  assert.match(prompt, /本地只读路径: .*middle.txt/)
+  assert.match(prompt, /消息已撤回/)
+  assert.equal(ctx.quoted, undefined)
+  assert.deepEqual(transport.downloadResourceCalls.map((call) => call.messageId), ['root', 'middle-file'])
+  assert.ok(prompt.endsWith('/Flex analyze both files'))
+})
+
+test('thread attachments share the ten-attempt cap, download newest first and preserve full tail paths', async () => {
+  const dir = await createTempDir()
+  const transport = new MockLarkTransport()
+  const messages = Array.from({ length: 30 }, (_, i): LarkMessageItem => ({
+    messageId: `thread-${i}`, createTimeMs: i, msgType: 'file',
+    content: JSON.stringify({ file_key: `key-${i}`, file_name: `${i}.log` }), senderType: 'user'
+  }))
+  for (let i = 0; i < 30; i++) transport.resourceLookup.set(`key-${i}`, 'payload')
+  transport.resourceLookup.set('direct', 'direct payload')
+  transport.threadLookup.set('t', { items: messages, hasMore: false })
+  const downloader = createRequestResourceDownloader({ transport, config: normalizeFileDownloadConfig({ fileDownloadEnabled: true, fileDownloadDir: dir }) })
+  const context = await buildMessageContext({ transport, downloader, msg: incomingMsg({
+    messageId: 'trigger', threadId: 't', rootId: 'thread-0', parentId: 'thread-20', createTimeMs: 40,
+    messageType: 'file', rawContent: JSON.stringify({ file_key: 'direct', file_name: 'direct.log' })
+  }) })
+  assert.equal(transport.downloadResourceCalls.length, 10)
+  assert.deepEqual(transport.downloadResourceCalls.map((call) => call.messageId), ['trigger', 'thread-20', ...Array.from({ length: 8 }, (_, i) => `thread-${29 - i}`)])
+  assert.match(context.thread!, /本地只读路径: .*20.log/)
+  assert.ok(!transport.downloadResourceCalls.some((call) => call.messageId === 'thread-21'))
+  assert.equal(context.quoted, undefined)
+  assert.match(context.thread!, /29.log/)
+  assert.ok(context.thread!.indexOf('21.log') < context.thread!.indexOf('29.log'))
+  assert.ok(Array.from(context.thread!).length <= 6000)
+  const paths = context.thread!.split('\n').filter((line) => line.includes('[附件已下载]'))
+  assert.equal(paths.length, 9)
+  for (const line of paths) assert.ok(!line.endsWith('…'))
+})
+
+test('thread rune overflow preserves pinned root and parent plus the latest message and full downloaded paths', async () => {
+  const transport = new MockLarkTransport()
+  const dir = await createTempDir()
+  const messages: LarkMessageItem[] = Array.from({ length: 20 }, (_, i) => ({ messageId: `long-${i}`, msgType: 'text', createTimeMs: i, content: JSON.stringify({ text: `${i} ${'文'.repeat(500)}` }) }))
+  messages.push({ messageId: 'latest', msgType: 'file', createTimeMs: 21, content: JSON.stringify({ file_key: 'latest', file_name: 'latest.log' }) })
+  transport.threadLookup.set('t', { items: messages, hasMore: false })
+  transport.resourceLookup.set('latest', 'log')
+  const downloader = createRequestResourceDownloader({ transport, config: normalizeFileDownloadConfig({ fileDownloadEnabled: true, fileDownloadDir: dir }) })
+  transport.messageLookup.set('outside-root', [{ messageId: 'outside-root', msgType: 'file', content: '{"file_key":"root-file","file_name":"pinned-root.log"}', createTimeMs: -1 }])
+  transport.resourceLookup.set('root-file', 'root data')
+  const ctx = await buildMessageContext({ transport, downloader, msg: incomingMsg({ threadId: 't', rootId: 'outside-root', parentId: 'long-1', createTimeMs: 30 }) })
+  assert.ok(Array.from(ctx.thread!).length <= 6000)
+  assert.match(ctx.thread!, /更早话题消息已省略/)
+  assert.match(ctx.thread!, /本地只读路径: .*latest.log/)
+  assert.match(ctx.thread!, /latest.log \| 文件名: latest.log \| 大小:/)
+  assert.match(ctx.thread!, /本地只读路径: .*pinned-root.log/)
+  assert.match(ctx.thread!, /当前回复引用.*1 文/)
+  assert.equal(ctx.quoted, undefined)
+})
 
 async function createTempDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'orca-lark-file-dl-'))

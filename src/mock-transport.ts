@@ -2,6 +2,8 @@ import type {
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkThreadListParams,
+  LarkThreadListResult,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkResourceDownloadParams,
@@ -88,6 +90,8 @@ export class MockLarkTransport implements LarkTransport {
   readonly failThreadReplyForMessageIds = new Set<string>()
   readonly failPatchForMessageIds = new Set<string>()
   readonly sentCards: RecordedSentCard[] = []
+  readonly listThreadCalls: LarkThreadListParams[] = []
+  readonly threadLookup = new Map<string, LarkThreadListResult | Error | ((params: LarkThreadListParams) => Promise<LarkThreadListResult>)>()
   readonly getMessageCalls: string[] = []
   /** Scripted `getMessage` results keyed by message_id; an `Error` value is thrown. Missing ids throw. */
   readonly messageLookup = new Map<string, LarkMessageItem[] | Error>()
@@ -218,6 +222,15 @@ export class MockLarkTransport implements LarkTransport {
       uuid: params.uuid
     })
     return { messageId: replyMessageId, repliedInThread: params.replyInThread }
+  }
+
+  async listThreadMessages(params: LarkThreadListParams): Promise<LarkThreadListResult> {
+    params.signal?.throwIfAborted()
+    this.listThreadCalls.push({ ...params })
+    const result = this.threadLookup.get(params.pageToken ?? params.threadId)
+    if (result instanceof Error) throw result
+    if (typeof result === 'function') return result(params)
+    return structuredClone(result ?? { items: [], hasMore: false })
   }
 
   async getMessage(messageId: string): Promise<LarkMessageItem[]> {

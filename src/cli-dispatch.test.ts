@@ -95,6 +95,129 @@ afterEach(async () => {
   setWorkerTestOverrides(null)
 })
 
+test('same-topic out-of-order dispatch preserves the latest watermark and watermark write failures leave accepted requests dispatched', async () => {
+  const transport = new MockLarkTransport()
+  setWorkerTestOverrides({ createTransport: async () => transport, startCallbackServer: false, now: () => NOW,
+    runCliCommand: async () => ({ exitCode: 0, signal: null, stdout: makeOrcaSendFullJson({ messageId: 'sent', chatId: 'shared-chat' }), stderr: '' })
+  })
+  const host = mockHost({ settings: { appId: 'cli_app', targetBot: 'Relay', autoConnect: true }, secrets: { [SECRET_APP_SECRET]: 'secret' },
+    storage: { [STORAGE_KEYS.owner]: { ownerOpenId: 'ou_owner_1', pairedAt: NOW } } })
+  const worker = await mountWorker(main, { host })
+  const send = (messageId: string, createTimeMs: number) => transport.simulateIncoming(makeMessage({ messageId, createTimeMs, threadId: 'same-topic' }))
+  try {
+    await send('initial', NOW)
+    const store = getActiveBridgeController()!.store
+    const key = store.listRequests().find((request) => request.messageId === 'initial')!.conversationKey
+    let releaseOlder!: () => void
+    let enteredOlder!: () => void
+    const gate = new Promise<void>((resolve) => { releaseOlder = resolve })
+    const entered = new Promise<void>((resolve) => { enteredOlder = resolve })
+    let blockNext = true
+    transport.threadLookup.set('same-topic', async () => {
+      if (blockNext) { blockNext = false; enteredOlder(); await gate }
+      return { items: [], hasMore: false }
+    })
+    const older = send('older', NOW + 1)
+    await entered
+    try {
+      await send('newer', NOW + 2)
+      assert.equal(store.getChatSession(key)!.lastSyncedMessageId, 'newer')
+    } finally { releaseOlder() }
+    await older
+    assert.equal(store.getChatSession(key)!.lastSyncedCreateTimeMs, NOW + 2)
+    assert.equal(store.getChatSession(key)!.lastSyncedMessageId, 'newer')
+
+    const upsert = store.upsertChatSession.bind(store)
+    store.upsertChatSession = async (key, session, aliases) => {
+      if (session.lastSyncedCreateTimeMs !== undefined) throw new Error('simulated watermark write failure')
+      return upsert(key, session, aliases)
+    }
+    try {
+      await send('accepted-with-failed-watermark', NOW + 3)
+      const record = store.listRequests().find((request) => request.messageId === 'accepted-with-failed-watermark')!
+      assert.equal(record.status, 'dispatched')
+      assert.equal(record.outcome, undefined)
+      assert.equal(store.getChatSession(key)!.lastSyncedMessageId, 'newer')
+    } finally { store.upsertChatSession = upsert }
+  } finally { await worker.deactivate() }
+})
+
+test('queued session route refreshes preserve watermark fields, and stale writes merge monotonically across aliases', async () => {
+  const mem = new Map<string, unknown>()
+  const storage = { get: async (key: string) => mem.get(key) as never, set: async (key: string, value: unknown) => { mem.set(key, value) }, delete: async (key: string) => { mem.delete(key) } }
+  const store = new BridgeStore(storage)
+  const route = { chatId: 'shared', botName: 'Relay', updatedAt: NOW }
+  await store.upsertChatSession('topic', { ...route, lastSyncedCreateTimeMs: 10, lastSyncedMessageId: 'a' }, ['alias'])
+  await Promise.all([
+    store.upsertChatSession('topic', { ...route, lastSyncedCreateTimeMs: 30, lastSyncedMessageId: 'z' }, ['alias']),
+    store.upsertChatSession('alias', route, ['topic']),
+    store.upsertChatSession('topic', { ...route, lastSyncedCreateTimeMs: 20, lastSyncedMessageId: 'old' }, ['alias']),
+    store.upsertChatSession('alias', { ...route, lastSyncedCreateTimeMs: 30, lastSyncedMessageId: 'a' }, ['topic'])
+  ])
+  assert.equal(store.getChatSession('topic')!.lastSyncedCreateTimeMs, 30)
+  assert.equal(store.getChatSession('topic')!.lastSyncedMessageId, 'z')
+  assert.deepEqual(store.getChatSession('topic'), store.getChatSession('alias'))
+  const loaded = new BridgeStore(storage)
+  await loaded.load()
+  assert.equal(loaded.getChatSession('alias')!.lastSyncedMessageId, 'z')
+  await store.upsertChatSession('topic', { ...route, chatId: 'new-session' })
+  assert.equal(store.getChatSession('topic')!.lastSyncedCreateTimeMs, undefined)
+})
+
+test('orca-cli thread watermark survives reload, skips old attachments, resets for new and bot switch, and never advances on rejection', async () => {
+  const dir = join(tmpdir(), `thread-watermark-${Date.now()}`)
+  const transport = new MockLarkTransport()
+  const bodies: string[] = []
+  let rejected = false
+  let count = 0
+  setWorkerTestOverrides({ createTransport: async () => transport, startCallbackServer: false, now: () => NOW,
+    runCliCommand: async (req) => {
+      bodies.push(req.stdin ?? '')
+      if (rejected) return { exitCode: 1, signal: null, stdout: JSON.stringify({ ok: false, error: { code: 'busy', message: 'busy' } }), stderr: '' }
+      const selector = req.args[req.args.indexOf('--chat') + 1]
+      return { exitCode: 0, signal: null, stdout: makeOrcaSendFullJson({ messageId: 'sent', chatId: selector === 'new' ? `chat-${++count}` : selector }), stderr: '' }
+    }
+  })
+  const host = mockHost({ settings: { appId: 'cli_app', targetBot: 'Relay', botRoutes: 'Coder', allowedChatIds: 'oc_group', autoConnect: true, fileDownloadEnabled: true, fileDownloadDir: dir },
+    secrets: { [SECRET_APP_SECRET]: 'secret' }, storage: { [STORAGE_KEYS.owner]: { ownerOpenId: 'ou_owner_1', pairedAt: NOW } } })
+  const worker = await mountWorker(main, { host })
+  const root = { messageId: 'root', msgType: 'file', createTimeMs: NOW - 10, content: JSON.stringify({ file_key: 'root-file', file_name: 'root.log' }) }
+  transport.resourceLookup.set('root-file', 'root log')
+  transport.threadLookup.set('thread', { items: [root], hasMore: false })
+  const send = async (id: string, time: number, command = 'analyze') => {
+    await transport.simulateIncoming(makeMessage({ messageId: id, createTimeMs: time, chatType: 'group', chatId: 'oc_group', rootId: 'root', threadId: 'thread',
+      text: `@_user_1 ${command.startsWith('/Coder') ? command : `/Relay ${command}`}`, mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Bot' }] }))
+  }
+  try {
+    await send('first', NOW)
+    assert.match(bodies.at(-1)!, /root.log/)
+    const store = getActiveBridgeController()!.store
+    const key = store.listRequests().find((r) => r.messageId === 'first')!.conversationKey
+    assert.equal(store.getChatSession(key)!.lastSyncedCreateTimeMs, NOW)
+    const reloaded = new BridgeStore({ get: async (key) => host.data().storage[key] as never, set: async () => {}, delete: async () => {} })
+    await reloaded.load()
+    assert.equal(reloaded.getChatSession(key)!.lastSyncedMessageId, 'first')
+    transport.threadLookup.set('thread', { items: [root, { messageId: 'middle', msgType: 'text', createTimeMs: NOW + 1, content: '{"text":"new middle"}' }], hasMore: false })
+    await send('second', NOW + 2)
+    assert.match(bodies.at(-1)!, /new middle/)
+    assert.ok(!bodies.at(-1)!.includes('root.log'))
+    assert.equal(transport.downloadResourceCalls.length, 1, 'old root is not downloaded as root-2.log')
+    rejected = true
+    await send('failed', NOW + 3)
+    assert.equal(store.getChatSession(key)!.lastSyncedMessageId, 'second')
+    rejected = false
+    await send('reset', NOW + 4, '/new fresh request')
+    assert.match(bodies.at(-1)!, /root.log/)
+    assert.equal(transport.downloadResourceCalls.length, 2)
+    await send('switch', NOW + 5, '/Coder analyze')
+    assert.match(bodies.at(-1)!, /root.log/)
+    assert.equal(transport.downloadResourceCalls.length, 3)
+  } finally {
+    await worker.deactivate()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('orca-cli mode: creates new Orca chat on first message, reuses same chatId on follow-ups (DM & group threads), embeds MCP contract, and survives restart', async () => {
   let fakeNow = NOW
   let chatCounter = 0

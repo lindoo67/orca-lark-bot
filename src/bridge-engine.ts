@@ -622,6 +622,9 @@ export class BridgeEngine {
     // (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
     // with no reaction, so the group sees nothing. Runs in the request queue and only while the
     // request is unsettled, so no "received" card can follow a terminal card.
+    const sessionAliasKeys: string[] = []
+    let fetchedItems: { createTimeMs: number; messageId: string }[] = []
+    let priorWatermark: { lastSyncedCreateTimeMs?: number; lastSyncedMessageId?: string } | undefined
     let promptForBot = decision.promptText
     if (transport) {
       await this.withRequestLock(requestId, async () => {
@@ -657,6 +660,51 @@ export class BridgeEngine {
         }
       })
 
+      // For a top-level group message that just opened a Feishu thread, register root/thread alias
+      // keys so subsequent replies inside that thread reuse the exact same Orca Chat session.
+      if (msg.chatType === 'group' && !msg.threadId && !msg.rootId) {
+        const settingsNow = this.getSettings()
+        sessionAliasKeys.push(
+          buildConversationKey({
+            domain: settingsNow.domain,
+            appId: settingsNow.appId,
+            targetBot,
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            rootId: msg.messageId,
+            messageId: msg.messageId
+          }).conversationKey
+        )
+        const latestThreadId = this.store.getRequest(requestId)?.threadId
+        if (latestThreadId) {
+          sessionAliasKeys.push(
+            buildConversationKey({
+              domain: settingsNow.domain,
+              appId: settingsNow.appId,
+              targetBot,
+              chatId: msg.chatId,
+              chatType: msg.chatType,
+              threadId: latestThreadId,
+              rootId: msg.messageId,
+              messageId: msg.messageId
+            }).conversationKey
+          )
+        }
+      } else if (msg.chatType === 'group' && msg.threadId && msg.rootId) {
+        const settingsNow = this.getSettings()
+        sessionAliasKeys.push(
+          buildConversationKey({
+            domain: settingsNow.domain,
+            appId: settingsNow.appId,
+            targetBot,
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            rootId: msg.rootId,
+            messageId: msg.messageId
+          }).conversationKey
+        )
+      }
+
       // Best-effort direct attachments + quoted-parent / merge_forward context (bounded; never blocks dispatch).
       const dlConfig = normalizeFileDownloadConfig(this.getSettings())
       const downloader = createRequestResourceDownloader({
@@ -667,7 +715,17 @@ export class BridgeEngine {
         nowMs: this.now(),
         log: this.log
       })
+      const existingSession = [conv.conversationKey, ...sessionAliasKeys]
+        .map((key) => this.store.getChatSession(key))
+        .find((session) => session?.botName.toLowerCase() === targetBot.toLowerCase())
+      priorWatermark = this.getSettings().dispatchMode === 'orca-cli' && !decision.resetSession ? existingSession : undefined
+      const excludeMessageIds = new Set(this.store.listRequests()
+        .filter((request) => request.chatId === msg.chatId && (!request.outcome || request.requestId === requestId))
+        .flatMap((request) => request.progressMessageId ? [request.progressMessageId] : []))
       const context = await buildMessageContext({
+        threadSinceCreateTimeMs: priorWatermark?.lastSyncedCreateTimeMs,
+        threadSinceMessageId: priorWatermark?.lastSyncedMessageId,
+        excludeMessageIds,
         transport,
         msg,
         ownerOpenId: this.store.getOwnerState().ownerOpenId,
@@ -676,6 +734,7 @@ export class BridgeEngine {
         signal: this.disposeController.signal,
         log: this.log
       })
+      fetchedItems = context.fetchedItems ?? []
       promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
     }
 
@@ -683,52 +742,6 @@ export class BridgeEngine {
     // so a terminal transition queued before this point has fully committed.
     if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
       return { handled: true, reason: 'already_settled', requestId }
-    }
-
-    // For a top-level group message that just opened a Feishu thread, register root/thread alias
-    // keys so subsequent replies inside that thread reuse the exact same Orca Chat session.
-    const sessionAliasKeys: string[] = []
-    if (msg.chatType === 'group' && !msg.threadId && !msg.rootId) {
-      const settingsNow = this.getSettings()
-      sessionAliasKeys.push(
-        buildConversationKey({
-          domain: settingsNow.domain,
-          appId: settingsNow.appId,
-          targetBot,
-          chatId: msg.chatId,
-          chatType: msg.chatType,
-          rootId: msg.messageId,
-          messageId: msg.messageId
-        }).conversationKey
-      )
-      const latestThreadId = this.store.getRequest(requestId)?.threadId
-      if (latestThreadId) {
-        sessionAliasKeys.push(
-          buildConversationKey({
-            domain: settingsNow.domain,
-            appId: settingsNow.appId,
-            targetBot,
-            chatId: msg.chatId,
-            chatType: msg.chatType,
-            threadId: latestThreadId,
-            rootId: msg.messageId,
-            messageId: msg.messageId
-          }).conversationKey
-        )
-      }
-    } else if (msg.chatType === 'group' && msg.threadId && msg.rootId) {
-      const settingsNow = this.getSettings()
-      sessionAliasKeys.push(
-        buildConversationKey({
-          domain: settingsNow.domain,
-          appId: settingsNow.appId,
-          targetBot,
-          chatId: msg.chatId,
-          chatType: msg.chatType,
-          rootId: msg.rootId,
-          messageId: msg.messageId
-        }).conversationKey
-      )
     }
 
     // Dispatch to Orca Bot (Orca CLI session reuse or legacy webhook.call) with opaque request_id.
@@ -756,6 +769,23 @@ export class BridgeEngine {
         errorMessage: dispatchRes.error ?? 'Dispatch to Orca Bot failed'
       }))
       return { handled: true, reason: 'dispatch_failed', requestId }
+    }
+
+    if (this.getSettings().dispatchMode === 'orca-cli') {
+      try {
+        const session = this.store.getChatSession(conv.conversationKey)
+        const newest = [...fetchedItems, msg].reduce((latest, item) =>
+          item.createTimeMs > latest.createTimeMs ||
+          (item.createTimeMs === latest.createTimeMs && item.messageId > latest.messageId) ? item : latest)
+        if (session && (session.lastSyncedCreateTimeMs === undefined || newest.createTimeMs > session.lastSyncedCreateTimeMs ||
+            (newest.createTimeMs === session.lastSyncedCreateTimeMs && newest.messageId > (session.lastSyncedMessageId ?? '')))) {
+          await this.store.upsertChatSession(conv.conversationKey, {
+            ...session, lastSyncedCreateTimeMs: newest.createTimeMs, lastSyncedMessageId: newest.messageId
+          }, sessionAliasKeys)
+        }
+      } catch (err) {
+        this.log(`accepted dispatch watermark persistence failed for ${requestId}: ${errText(err)}`)
+      }
     }
 
     // The Bot's response window starts when it has the request, not when the event arrived

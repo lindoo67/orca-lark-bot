@@ -15,6 +15,8 @@ import type {
   LarkMention,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkThreadListParams,
+  LarkThreadListResult,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkResourceDownloadParams,
@@ -617,6 +619,29 @@ export class FeishuDirectTransport implements LarkTransport {
       replyInThread: params.replyInThread,
       uuid: params.uuid
     })
+  }
+
+  async listThreadMessages(input: LarkThreadListParams): Promise<LarkThreadListResult> {
+    const params = new URLSearchParams({
+      container_id_type: 'thread',
+      container_id: input.threadId,
+      sort_type: input.sortType ?? 'ByCreateTimeDesc',
+      page_size: String(Math.min(50, Math.max(1, Math.floor(Number.isFinite(input.pageSize) ? input.pageSize! : 50))))
+    })
+    if (input.pageToken) params.set('page_token', input.pageToken)
+    try {
+      const data = await this.apiRequest<{ items?: unknown; has_more?: boolean; page_token?: string }>(
+        'GET', `/open-apis/im/v1/messages?${params}`, undefined, input.signal
+      )
+      return { items: parseRawMessageItems(data.items), hasMore: data.has_more === true, pageToken: data.page_token }
+    } catch (cause) {
+      // Network and server error messages may echo the complete URL, thread id or cursor.
+      // Keep the business error code useful to callers without propagating those messages.
+      const code = (cause as { feishuCode?: unknown } | null)?.feishuCode
+      const err = new Error(`Feishu API GET /open-apis/im/v1/messages failed (code=${typeof code === 'number' ? code : 'unknown'})`) as Error & { feishuCode?: number }
+      if (typeof code === 'number') err.feishuCode = code
+      throw err
+    }
   }
 
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {

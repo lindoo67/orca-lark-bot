@@ -39,6 +39,10 @@ export interface LarkReplyResult {
  * message Feishu returns the message itself followed by its children (`upper_message_id`).
  */
 export interface LarkMessageItem {
+  rootId?: string
+  parentId?: string
+  threadId?: string
+  chatId?: string
   messageId: string
   msgType: string
   content: string
@@ -119,7 +123,22 @@ export type LarkMessageHandler = (
 ) => void | Promise<void | { completion?: Promise<unknown> }>
 export type LarkStatusHandler = (status: LarkTransportStatus) => void
 
+export interface LarkThreadListParams {
+  threadId: string
+  sortType?: 'ByCreateTimeAsc' | 'ByCreateTimeDesc'
+  pageSize?: number
+  pageToken?: string
+  signal?: AbortSignal
+}
+
+export interface LarkThreadListResult {
+  items: LarkMessageItem[]
+  hasMore: boolean
+  pageToken?: string
+}
+
 export interface LarkTransport {
+  listThreadMessages?(params: LarkThreadListParams): Promise<LarkThreadListResult>
   readonly kind: 'direct' | 'node-sdk' | 'mock'
   start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void>
   stop(): Promise<void>

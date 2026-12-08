@@ -159,7 +159,9 @@ export class BridgeStore {
           this.sessionsMap.set(item.conversationKey, {
             chatId: item.chatId,
             botName: item.botName,
-            updatedAt: item.updatedAt
+            updatedAt: item.updatedAt,
+            lastSyncedCreateTimeMs: typeof item.lastSyncedCreateTimeMs === 'number' && Number.isFinite(item.lastSyncedCreateTimeMs) ? item.lastSyncedCreateTimeMs : undefined,
+            lastSyncedMessageId: typeof item.lastSyncedMessageId === 'string' ? item.lastSyncedMessageId : undefined
           })
         }
       }
@@ -178,7 +180,9 @@ export class BridgeStore {
           this.sessionsMap.set(conversationKey, {
             chatId: item.chatId,
             botName: item.botName,
-            updatedAt: item.updatedAt
+            updatedAt: item.updatedAt,
+            lastSyncedCreateTimeMs: typeof item.lastSyncedCreateTimeMs === 'number' && Number.isFinite(item.lastSyncedCreateTimeMs) ? item.lastSyncedCreateTimeMs : undefined,
+            lastSyncedMessageId: typeof item.lastSyncedMessageId === 'string' ? item.lastSyncedMessageId : undefined
           })
         }
       }
@@ -338,11 +342,25 @@ export class BridgeStore {
       const clean: OrcaChatSession = {
         chatId: session.chatId.trim(),
         botName: session.botName.trim(),
-        updatedAt: session.updatedAt
+        updatedAt: session.updatedAt,
+        lastSyncedCreateTimeMs: session.lastSyncedCreateTimeMs,
+        lastSyncedMessageId: session.lastSyncedMessageId
       }
       const keys = Array.from(
         new Set([conversationKey, ...(aliasKeys ?? [])].map((k) => k.trim()).filter(Boolean))
       )
+      // Merge inside the storage queue: route refreshes and late accepted requests must not
+      // erase or roll back a watermark written while they were waiting to persist.
+      for (const key of keys) {
+        const existing = this.sessionsMap.get(key)
+        if (!existing || existing.chatId !== clean.chatId || existing.botName.toLowerCase() !== clean.botName.toLowerCase()) continue
+        if (existing.lastSyncedCreateTimeMs !== undefined &&
+            (clean.lastSyncedCreateTimeMs === undefined || existing.lastSyncedCreateTimeMs > clean.lastSyncedCreateTimeMs ||
+             (existing.lastSyncedCreateTimeMs === clean.lastSyncedCreateTimeMs && (existing.lastSyncedMessageId ?? '') > (clean.lastSyncedMessageId ?? '')))) {
+          clean.lastSyncedCreateTimeMs = existing.lastSyncedCreateTimeMs
+          clean.lastSyncedMessageId = existing.lastSyncedMessageId
+        }
+      }
       const next = new Map(this.sessionsMap)
       for (const key of keys) {
         next.set(key, structuredClone(clean))
@@ -395,7 +413,9 @@ export class BridgeStore {
       conversationKey,
       chatId: session.chatId,
       botName: session.botName,
-      updatedAt: session.updatedAt
+      updatedAt: session.updatedAt,
+      lastSyncedCreateTimeMs: session.lastSyncedCreateTimeMs,
+      lastSyncedMessageId: session.lastSyncedMessageId
     }))
     const protectedSet = new Set(protectedKeys)
     const activeKeys = new Set<string>()
@@ -415,10 +435,7 @@ export class BridgeStore {
     const kept = prune(entries, evictionOrder, MAX_CHAT_SESSION_ENTRIES)
     await writeBoundedValue(this.storage, STORAGE_KEYS.sessions, kept)
     this.sessionsMap = new Map(
-      kept.map(({ conversationKey, chatId, botName, updatedAt }) => [
-        conversationKey,
-        { chatId, botName, updatedAt }
-      ])
+      kept.map(({ conversationKey, ...session }) => [conversationKey, session])
     )
   }
 
