@@ -17,6 +17,7 @@ import {
   normalizeFileDownloadConfig
 } from './lark/file-download'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
+import { PreparationProgress } from './lark/preparation-progress'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
@@ -120,6 +121,7 @@ export class BridgeEngine {
    * orphaned `received` records are still recovered by `initialize()` / sweeps.
    */
   private readonly preparingRequestIds = new Set<string>()
+  private readonly preparationReporters = new Map<string, PreparationProgress>()
   /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
   private readonly lateDeliveries = new Set<string>()
   /** Cancelled on `dispose()` so any in-flight context/attachment download aborts cleanly on shutdown. */
@@ -157,6 +159,8 @@ export class BridgeEngine {
   }
 
   dispose(): void {
+    for (const reporter of this.preparationReporters.values()) reporter.close()
+    this.preparationReporters.clear()
     this.disposeController.abort()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
@@ -707,9 +711,22 @@ export class BridgeEngine {
 
       // Best-effort direct attachments + quoted-parent / merge_forward context (bounded; never blocks dispatch).
       const dlConfig = normalizeFileDownloadConfig(this.getSettings())
+      const progressMessageId = this.store.getRequest(requestId)?.progressMessageId
+      const reporter = new PreparationProgress(async (lines, valid) => {
+        await this.withRequestLock(requestId, async () => {
+          const current = this.store.getRequest(requestId)
+          if (!valid() || this.disposeController.signal.aborted || !current || current.outcome ||
+              current.status !== 'received' || !progressMessageId || current.progressMessageId !== progressMessageId) return
+          await transport.patchCard(progressMessageId, this.buildCard(current, {
+            stage: 'preparing', preparationLines: lines
+          }))
+        })
+      }, this.now)
+      this.preparationReporters.set(requestId, reporter)
       const downloader = createRequestResourceDownloader({
         transport,
         config: dlConfig,
+        onProgress: reporter.download,
         targetBot,
         conversationKey: conv.conversationKey,
         nowMs: this.now(),
@@ -722,25 +739,37 @@ export class BridgeEngine {
       const excludeMessageIds = new Set(this.store.listRequests()
         .filter((request) => request.chatId === msg.chatId && (!request.outcome || request.requestId === requestId))
         .flatMap((request) => request.progressMessageId ? [request.progressMessageId] : []))
-      const context = await buildMessageContext({
-        threadSinceCreateTimeMs: priorWatermark?.lastSyncedCreateTimeMs,
-        threadSinceMessageId: priorWatermark?.lastSyncedMessageId,
-        excludeMessageIds,
-        transport,
-        msg,
-        ownerOpenId: this.store.getOwnerState().ownerOpenId,
-        downloader,
-        timeoutMs: downloader ? dlConfig.contextTimeoutMs : CONTEXT_LIMITS.timeoutMs,
-        signal: this.disposeController.signal,
-        log: this.log
-      })
-      fetchedItems = context.fetchedItems ?? []
-      promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
+      try {
+        const context = await buildMessageContext({
+          onStage: reporter.stage,
+          threadSinceCreateTimeMs: priorWatermark?.lastSyncedCreateTimeMs,
+          threadSinceMessageId: priorWatermark?.lastSyncedMessageId,
+          excludeMessageIds,
+          transport,
+          msg,
+          ownerOpenId: this.store.getOwnerState().ownerOpenId,
+          downloader,
+          timeoutMs: downloader ? dlConfig.contextTimeoutMs : CONTEXT_LIMITS.timeoutMs,
+          signal: this.disposeController.signal,
+          log: this.log
+        })
+        fetchedItems = context.fetchedItems ?? []
+        promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
+      } finally {
+        reporter.close()
+        this.preparationReporters.delete(requestId)
+      }
+      if (reporter.prepNote) {
+        await this.withRequestLock(requestId, async () => {
+          if (this.isSettled(requestId)) return
+          await this.store.updateRequest(requestId, (cur) => ({ ...cur, prepNote: reporter.prepNote }))
+        })
+      }
     }
 
     // Never wake the Bot for a request that was settled meanwhile. Checked in the request queue,
     // so a terminal transition queued before this point has fully committed.
-    if (await this.withRequestLock(requestId, async () => this.isSettled(requestId))) {
+    if (await this.withRequestLock(requestId, async () => this.disposeController.signal.aborted || this.isSettled(requestId))) {
       return { handled: true, reason: 'already_settled', requestId }
     }
 
@@ -1252,6 +1281,7 @@ export class BridgeEngine {
   ): Record<string, unknown> {
     return buildStageCard({
       ...params,
+      note: [params.note && record.prepNote ? Array.from(record.prepNote).slice(0, 200).join('') : record.prepNote, params.note].filter(Boolean).join('；') || undefined,
       botName: record.targetBot,
       requestId: record.requestId,
       promptPreview: record.promptText,

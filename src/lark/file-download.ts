@@ -112,6 +112,23 @@ export type ResourceDownloadOutcome =
       kindLabel: ExtractedMessageResource['kindLabel']
     }
 
+export interface DownloadProgressEvent {
+  resourceId: string
+  phase: 'start' | 'bytes' | 'complete' | 'failed'
+  fileName?: string
+  downloadedBytes: number
+  totalBytes?: number
+  reason?: string
+}
+
+/** Observers are synchronous, best-effort notifications, never part of the download chain. */
+export function notifyProgress<T>(observer: ((event: T) => void) | undefined, event: T): void {
+  try {
+    const result = observer?.(event)
+    void Promise.resolve(result).catch(() => undefined)
+  } catch { /* UI observers must not affect resource handling. */ }
+}
+
 export interface FileDownloadConfig {
   enabled: boolean
   downloadDir: string
@@ -692,7 +709,7 @@ export async function fetchFeishuMessageResource(options: {
     const rawLength = res.headers.get('content-length')
     const parsedLen = rawLength !== null && rawLength.trim() !== '' ? Number(rawLength) : NaN
     const contentLength =
-      Number.isFinite(parsedLen) && parsedLen >= 0 ? Math.floor(parsedLen) : undefined
+      Number.isSafeInteger(parsedLen) && parsedLen > 0 && /^\d+$/.test(rawLength?.trim() ?? '') ? parsedLen : undefined
 
     if (!res.ok) {
       const errBody = await readBoundedText(res, 8192)
@@ -1044,10 +1061,24 @@ export async function downloadAndSaveResource(options: {
   signal?: AbortSignal
   log?: (msg: string) => void
 }): Promise<ResourceDownloadOutcome> {
+  return downloadAndSaveResourceCore(options)
+}
+
+async function downloadAndSaveResourceCore(
+  options: Parameters<typeof downloadAndSaveResource>[0],
+  observer?: (event: Omit<DownloadProgressEvent, 'resourceId'>) => void
+): Promise<ResourceDownloadOutcome> {
+  let downloadedBytes = 0
+  let contentTotalBytes: number | undefined
+  const emit = (phase: DownloadProgressEvent['phase'], reason?: string): void =>
+    notifyProgress(observer, { phase, downloadedBytes, totalBytes: contentTotalBytes, fileName: options.resource.rawFileName ? sanitizeFileName(options.resource.rawFileName) : options.resource.kindLabel,
+      reason: reason?.startsWith('下载失败') ? '下载失败' : reason })
+  emit('start')
   const { transport, messageId, resource, maxBytes, log } = options
   const displayHint = resource.rawFileName ? sanitizeFileName(resource.rawFileName) : undefined
 
   if (!transport.downloadMessageResource) {
+    emit('failed', '当前传输层不支持资源下载接口')
     return {
       ok: false,
       fileName: displayHint,
@@ -1085,9 +1116,10 @@ export async function downloadAndSaveResource(options: {
       signal
     })
 
-    if (stream.contentLength !== undefined && stream.contentLength > maxBytes) {
+    contentTotalBytes = Number.isSafeInteger(stream.contentLength) && stream.contentLength! > 0 ? stream.contentLength : undefined
+    if (contentTotalBytes !== undefined && contentTotalBytes > maxBytes) {
       await stream.body.cancel().catch(() => undefined)
-      throw new ResourceTooLargeError(maxBytes, stream.contentLength)
+      throw new ResourceTooLargeError(maxBytes, contentTotalBytes)
     }
 
     dirs = await ensureSafeDownloadHierarchy(
@@ -1120,6 +1152,8 @@ export async function downloadAndSaveResource(options: {
           await reader.cancel().catch(() => undefined)
           throw new ResourceTooLargeError(maxBytes)
         }
+        downloadedBytes += value.byteLength
+        emit('bytes')
         let offset = 0
         while (offset < value.byteLength) {
           const { bytesWritten } = await handle.write(value, offset, value.byteLength - offset)
@@ -1141,6 +1175,7 @@ export async function downloadAndSaveResource(options: {
     const { finalPath, fileName } = await moveTempToUniqueFinal(dirs.realSessionDir, tmpPath, safeName)
     tmpPath = undefined
     succeeded = true
+    emit('complete')
 
     return {
       ok: true,
@@ -1158,6 +1193,7 @@ export async function downloadAndSaveResource(options: {
       await unlink(tmpPath).catch(() => undefined)
     }
     const reason = classifyDownloadError(err, maxBytes)
+    emit('failed', reason)
     log?.(
       `resource download degraded (msg=${messageId}, type=${resource.type}): ${redactErrorDetail(
         err instanceof Error ? err.message : String(err)
@@ -1414,6 +1450,7 @@ export function createRequestResourceDownloader(options: {
   conversationKey?: string
   nowMs?: number
   log?: (msg: string) => void
+  onProgress?: (event: DownloadProgressEvent) => void
 }): RequestResourceDownloader | undefined {
   const { transport, config, targetBot, conversationKey, log } = options
   if (!config.enabled) return undefined
@@ -1461,34 +1498,25 @@ export function createRequestResourceDownloader(options: {
         const cacheKey = `${messageId}:${res.type}:${res.fileKey}`
         let pending = seen.get(cacheKey)
         if (!pending) {
+          const resourceId = randomBytes(12).toString('hex')
+          const observe = (event: Omit<DownloadProgressEvent, 'resourceId'>): void =>
+            notifyProgress(options.onProgress, { ...event, resourceId })
           if (count >= MAX_FILES_PER_REQUEST) {
-            lines.push(
-              formatAttachmentOutcomeLine(
-                {
-                  ok: false,
-                  fileName: res.rawFileName ? sanitizeFileName(res.rawFileName) : undefined,
-                  reason: `单次请求附件下载数已达上限 (${MAX_FILES_PER_REQUEST} 个)`,
-                  kindLabel: res.kindLabel
-                },
-                multi
-              )
-            )
-            continue
+            const outcome: ResourceDownloadOutcome = {
+              ok: false, fileName: res.rawFileName ? sanitizeFileName(res.rawFileName) : undefined,
+              reason: `单次请求附件下载数已达上限 (${MAX_FILES_PER_REQUEST} 个)`, kindLabel: res.kindLabel
+            }
+            pending = Promise.resolve().then(() => {
+              observe({ phase: 'failed', downloadedBytes: 0, fileName: outcome.fileName, reason: outcome.reason })
+              return outcome
+            })
+          } else {
+            count++
+            pending = Promise.resolve().then(() => downloadAndSaveResourceCore({
+              transport, messageId, resource: res, downloadDir: config.downloadDir, maxBytes,
+              timeoutMs: config.downloadTimeoutMs, targetBot, conversationKey, nowMs, signal, log
+            }, observe))
           }
-          count++
-          pending = downloadAndSaveResource({
-            transport,
-            messageId,
-            resource: res,
-            downloadDir: config.downloadDir,
-            maxBytes,
-            timeoutMs: config.downloadTimeoutMs,
-            targetBot,
-            conversationKey,
-            nowMs,
-            signal,
-            log
-          })
           seen.set(cacheKey, pending)
         }
         const outcome = await pending

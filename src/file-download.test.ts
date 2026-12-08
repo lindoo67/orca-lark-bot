@@ -37,6 +37,7 @@ import {
   sanitizeBotDirName,
   sanitizeFileName
 } from './lark/file-download'
+import type { DownloadProgressEvent } from './lark/file-download'
 import {
   BARE_FORWARD_TASK,
   buildMessageContext,
@@ -48,6 +49,91 @@ import {
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import { FEISHU_RESOURCE_TIMEOUT_MS, type LarkIncomingMessage, type LarkMessageItem } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
+
+test('download snapshots count each chunk once, ignore cache hits, and isolate thrown and rejected observers', async () => {
+  const dir = await createTempDir()
+  for (const contentLength of [6, undefined, 0, NaN, -1, 2.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const transport = new MockLarkTransport()
+    // Invalid lengths must not be trusted as totals; use a stream adapter without header enforcement.
+    transport.downloadMessageResource = async () => ({ contentLength, body: new ReadableStream({ start(ctrl) {
+      ctrl.enqueue(new Uint8Array([1, 2]))
+      ctrl.enqueue(new Uint8Array())
+      ctrl.enqueue(new Uint8Array([3, 4, 5, 6]))
+      ctrl.close()
+    } }) })
+    const events: DownloadProgressEvent[] = []
+    const downloader = createRequestResourceDownloader({ transport,
+      config: { ...normalizeFileDownloadConfig({ fileDownloadEnabled: true }), downloadDir: dir, retentionDays: 0 },
+      onProgress: (event) => {
+        events.push(event)
+        if (event.phase === 'start') throw new Error('observer failed')
+        return Promise.reject(new Error('observer rejected'))
+      }
+    })!
+    const content = JSON.stringify({ file_key: 'secret_file_key', file_name: '../../app_*.log' })
+    await downloader.resolveMessageAttachments('message', 'file', content)
+    const before = events.length
+    await downloader.resolveMessageAttachments('message', 'file', content)
+    assert.equal(events.length, before)
+      assert.deepEqual(events.map((e) => e.downloadedBytes), [0, 2, 6, 6])
+      assert.equal(events.at(-1)?.phase, 'complete')
+      assert.equal(events.at(-1)?.totalBytes, contentLength === 6 ? 6 : undefined)
+    assert.ok(events.every((e) => !JSON.stringify(e).includes('secret_file_key') && !JSON.stringify(e).includes(dir)))
+  }
+})
+
+test('JSON peek replay and partial disk writes do not double-count downloaded bytes', async () => {
+  const dir = await createTempDir()
+  const probe = await open(join(dir, 'probe'), 'w')
+  const prototype = Object.getPrototypeOf(probe)
+  const write = prototype.write
+  let writeCalls = 0
+  prototype.write = function (buffer: Uint8Array, offset: number, length: number) {
+    writeCalls++
+    return write.call(this, buffer, offset, Math.min(1, length))
+  }
+  try {
+    const payload = '{"message":"hello"}'
+    for (const rawLength of [String(payload.length), '0', '-1', '1.5', 'NaN', '9007199254740992', '']) {
+      const transport = new MockLarkTransport()
+      transport.downloadMessageResource = async (params) => fetchFeishuMessageResource({
+        domain: 'https://example.test', getToken: async () => 'token', params,
+        fetchImpl: async () => new Response(payload, { headers: { 'Content-Type': 'application/json', 'Content-Length': rawLength } })
+      })
+      const events: DownloadProgressEvent[] = []
+      const downloader = createRequestResourceDownloader({ transport,
+        config: { ...normalizeFileDownloadConfig({ fileDownloadEnabled: true }), downloadDir: dir, retentionDays: 0 },
+        onProgress: (event) => { events.push(event) }
+      })!
+      await downloader.resolveMessageAttachments('json', 'file', '{"file_key":"json"}')
+      assert.equal(events.at(-1)?.phase, 'complete')
+      assert.equal(events.at(-1)?.downloadedBytes, payload.length)
+      assert.equal(events.at(-1)?.totalBytes, rawLength === String(payload.length) ? payload.length : undefined)
+      assert.equal(events.filter((event) => event.phase === 'bytes').length, 1)
+    }
+    assert.ok(writeCalls >= payload.length * 7)
+  } finally {
+    prototype.write = write
+    await probe.close()
+  }
+})
+
+test('download progress failures redact raw errors and header-limit rejection emits failed', async () => {
+  const dir = await createTempDir()
+  const transport = new MockLarkTransport()
+  transport.resourceLookup.set('secret', new Error('/private/token/raw-error'))
+  transport.resourceLookup.set('large', { data: 'x', contentLength: 4 * 1024 * 1024 })
+  const events: DownloadProgressEvent[] = []
+  const downloader = createRequestResourceDownloader({ transport,
+    config: { ...normalizeFileDownloadConfig({ fileDownloadEnabled: true, fileMaxSizeMb: 1 }), downloadDir: dir, retentionDays: 0 },
+    onProgress: (event) => { events.push(event) }
+  })!
+  await downloader.resolveMessageAttachments('m', 'file', '{"file_key":"secret"}')
+  await downloader.resolveMessageAttachments('m', 'file', '{"file_key":"large"}')
+  assert.deepEqual(events.map((e) => e.phase), ['start', 'failed', 'start', 'failed'])
+  assert.ok(!JSON.stringify(events).includes('raw-error'))
+  assert.ok(events[3].reason?.includes('超过'))
+})
 import {
   DEFAULT_FILE_CONTEXT_TIMEOUT_SEC,
   DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,

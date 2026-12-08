@@ -49,6 +49,28 @@ function incoming(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMes
 
 const text = (t: string): string => JSON.stringify({ text: t })
 
+test('context stage hooks report quoted lookup and discovered attachments without changing results or propagating observer errors', async () => {
+  const transport = new MockLarkTransport()
+  transport.messageLookup.set('parent', [item({ messageId: 'parent', msgType: 'file', content: '{"file_key":"opaque_key","file_name":"app.log"}' })])
+  const params = { transport, msg: incoming({ parentId: 'parent' }), downloader: {
+    resolveMessageAttachments: async () => ['[附件未下载: 测试跳过]']
+  } }
+  const baseline = await buildMessageContext(params)
+  const labels: string[] = []
+  const counts: number[] = []
+  const hooked = await buildMessageContext({ ...params, onStage: (event) => {
+    labels.push(event.label)
+    if (event.attachmentCount !== undefined) counts.push(event.attachmentCount)
+    if (event.phase === 'start') throw new Error('broken UI')
+    return Promise.reject(new Error('rejected UI'))
+  } })
+  assert.deepEqual(hooked, baseline)
+  assert.ok(labels.includes('正在拉取引用消息…'))
+  assert.ok(labels.includes('引用消息已获取'))
+  assert.ok(counts.includes(1))
+  assert.ok(!labels.join('').includes('opaque_key'))
+})
+
 test('describeMessageContent renders text/post/image/file/interactive/merge_forward without leaking raw JSON', () => {
   assert.equal(describeMessageContent('text', text('hello')), 'hello')
   assert.equal(describeMessageContent('text', 'not json'), 'not json')

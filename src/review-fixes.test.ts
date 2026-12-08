@@ -141,6 +141,26 @@ function groupMsg(id: string, overrides: Partial<LarkIncomingMessage> = {}): Lar
   }
 }
 
+test('preparation oversized attachment note persists into working and final Owner DM cards without group leakage', async () => {
+  const h = await harness({ settings: { fileMaxSizeMb: 1 } })
+  try {
+    h.transport.resourceLookup.set('oversize', { data: 'x', contentLength: 5 * 1024 * 1024 })
+    const result = await h.engine.handleIncomingMessage(groupMsg('prep-note', {
+      messageType: 'file', text: '/Agent 分析文件', rawContent: '{"file_key":"oversize","file_name":"app.log"}'
+    }))
+    const record = h.store.getRequest(result.requestId!)!
+    assert.ok(record.prepNote?.includes('超过'))
+    assert.ok(JSON.stringify(h.transport.cardPatches.at(-1)?.card).includes('准备提示'))
+    assert.ok(!h.transport.cardPatches.some((p) => JSON.stringify(p.card).includes('PREPARING')), 'small request never flashes preparing')
+    await h.engine.handleBotComplete({ requestId: record.requestId, answer: '完成' })
+    assert.ok(JSON.stringify(h.transport.cardPatches.at(-1)?.card).includes('准备提示'))
+    assert.equal(h.store.getRequest(record.requestId)?.status, 'posted')
+    assert.equal(h.store.getRequest(record.requestId)?.prepNote, undefined)
+    assert.equal(h.transport.cardReplies.length, 0)
+    assert.ok(h.transport.cardPatches.every((p) => p.messageId === record.progressMessageId))
+  } finally { h.engine.dispose() }
+})
+
 /** Same check as `String.prototype.isWellFormed` (ES2024): no lone UTF-16 surrogates. */
 function isWellFormed(text: string): boolean {
   return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)
@@ -658,6 +678,49 @@ test('P2: post and card @-mentions resolve through the mention sequence key', ()
 // Round-2 review findings (R2-P1-1..R2-P1-8, R2-P2).
 
 const tick = () => new Promise((r) => setTimeout(r, 0))
+
+test('preparation PATCH in flight is serialized before working and terminal states; dispose revokes queued work', async () => {
+  for (const ending of ['working', 'complete', 'fail', 'dispose']) {
+    const h = await harness()
+    let finishContext!: (items: LarkMessageItem[]) => void
+    const context = new Promise<LarkMessageItem[]>((resolve) => { finishContext = resolve })
+    h.transport.getMessage = async () => context
+    let releasePatch!: () => void
+    const held = new Promise<void>((resolve) => { releasePatch = resolve })
+    const original = h.transport.patchCard.bind(h.transport)
+    let preparingStarted = false
+    h.transport.patchCard = async (id, card) => {
+      if (JSON.stringify(card).includes('PREPARING')) { preparingStarted = true; await held }
+      await original(id, card)
+    }
+    const incoming = h.engine.handleIncomingMessage(groupMsg(`prep-race-${ending}`, { parentId: 'quote' }))
+    await tick()
+    h.clock.now += 1000
+    await new Promise((resolve) => setTimeout(resolve, 930))
+    assert.equal(preparingStarted, true)
+    const id = h.store.listRequests()[0].requestId
+    const persisted = JSON.stringify([...h.data])
+    finishContext([])
+    await tick()
+    let terminal: Promise<unknown> | undefined
+    if (ending === 'complete') terminal = h.engine.handleBotComplete({ requestId: id, answer: 'done' })
+    if (ending === 'fail') terminal = h.engine.handleBotFail({ requestId: id, error: 'failed' })
+    if (ending === 'dispose') h.engine.dispose()
+    assert.equal(JSON.stringify([...h.data]), persisted, 'preparation never writes storage')
+    releasePatch()
+    await incoming
+    await terminal
+    await tick()
+    const patches = h.transport.cardPatches.map((p) => JSON.stringify(p.card))
+    const prep = patches.findIndex((p) => p.includes('PREPARING'))
+    assert.equal(prep, 0)
+    assert.ok(patches.slice(prep + 1).every((p) => !p.includes('PREPARING')))
+    if (ending === 'dispose') assert.equal(h.dispatched.length, 0)
+    else assert.ok(patches.at(-1)?.includes(ending === 'working' ? 'WORKING' : ending === 'complete' ? 'DONE' : 'FAILED'))
+    assert.equal(h.transport.cardReplies.length, 0, 'Owner DM progress never leaks into group')
+    h.engine.dispose()
+  }
+})
 
 function heldSendCard(t: MockLarkTransport): { release: () => void } {
   const original = MockLarkTransport.prototype.sendCard.bind(t)

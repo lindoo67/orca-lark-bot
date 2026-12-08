@@ -293,6 +293,7 @@ export interface BridgeRequestRecord {
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   progressMessageId?: string
+  prepNote?: string
   replyMessageId?: string
   repliedInThread?: boolean
   reactionId?: string

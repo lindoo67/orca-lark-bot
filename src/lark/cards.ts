@@ -55,7 +55,7 @@ function fitCard(text: string, render: (body: string) => Record<string, unknown>
   return card
 }
 
-export type CardStage = 'received' | 'processing' | 'completed' | 'failed' | 'timeout'
+export type CardStage = 'received' | 'preparing' | 'processing' | 'completed' | 'failed' | 'timeout'
 
 export interface BuildProgressCardParams {
   stage: CardStage
@@ -63,6 +63,8 @@ export interface BuildProgressCardParams {
   requestId: string
   promptPreview: string
   progressHistory?: readonly ProgressEntry[]
+  preparationLines?: readonly string[]
+  preparationDispatching?: boolean
   finalAnswer?: string
   errorMessage?: string
   /** Optional grey note shown above the body (e.g. late delivery after timeout). */
@@ -81,6 +83,7 @@ export function buildChatAppLink(domain: string, chatId: string): string {
 }
 
 const STAGE_META: Record<CardStage, { title: string; template: string; badge: string }> = {
+  preparing: { title: '正在准备请求', template: 'wathet', badge: 'PREPARING' },
   received: {
     title: '已收到请求',
     template: 'wathet',
@@ -150,6 +153,8 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
 
   if (params.stage === 'received') {
     mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)}`
+  } else if (params.stage === 'preparing') {
+    mainText = `> ${truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)}\n\n**准备进展**\n${[...(params.preparationLines ?? []), ...(params.preparationDispatching ? [`⏳ 正在唤醒 **${params.botName}**…`] : [])].slice(-4).map((line) => truncate(line, 350)).join('\n')}`
   } else if (params.stage === 'processing') {
     const recentSteps = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
     const lines =

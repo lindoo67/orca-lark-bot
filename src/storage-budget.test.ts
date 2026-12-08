@@ -126,6 +126,34 @@ function assertBudget(writes: ReturnType<typeof harness>['writes']): void {
 
 const MARKDOWN = '**更新** 🌍 "\\\u0000\n'.repeat(13_000)
 
+test('posted compaction drops preparation notes on load, save, update and late delivery', async () => {
+  const note = '准备附件降级摘要'
+  const h = harness([request('legacy-posted', { status: 'posted', prepNote: note })])
+  await h.store.load()
+  assert.equal(h.store.getRequest('legacy-posted')?.prepNote, undefined)
+  await h.store.saveRequest(request('saved-posted', { status: 'posted', prepNote: note }))
+  assert.equal(h.store.getRequest('saved-posted')?.prepNote, undefined)
+  await h.store.saveRequest(request('pending', { prepNote: '🧪'.repeat(500) }))
+  assert.equal(Array.from(h.store.getRequest('pending')?.prepNote ?? '').length, 300)
+  await h.store.updateRequest('pending', (cur) => ({ ...cur, status: 'posted' }))
+  assert.equal(h.store.getRequest('pending')?.prepNote, undefined)
+  assert.ok(!JSON.stringify(h.data.get(STORAGE_KEYS.requests)).includes('prepNote'), 'serialized posted history releases note bytes')
+
+  await h.store.saveRequest(request('late', { status: 'timeout', outcome: 'timeout', prepNote: note }))
+  assert.equal(h.store.getRequest('late')?.prepNote, note, 'pending late delivery retains its note')
+  assert.equal((await h.engine.handleBotComplete({ requestId: 'late', answer: '迟到结果' })).ok, true)
+  assert.ok(JSON.stringify(h.transport.cardReplies.at(-1)?.card).includes(note), 'late card is built before note cleanup')
+  assert.equal(h.store.getRequest('late')?.status, 'posted')
+  assert.equal(h.store.getRequest('late')?.deliveredLate, true)
+  assert.equal(h.store.getRequest('late')?.prepNote, undefined)
+  assert.ok(!JSON.stringify(h.data.get(STORAGE_KEYS.requests)).includes('prepNote'))
+  const restored = new BridgeStore(h.storage)
+  await restored.load()
+  assert.equal(restored.getRequest('late')?.prepNote, undefined)
+  assertBudget(h.writes)
+  h.engine.dispose()
+})
+
 test('large progress, complete, fail, and notify callbacks stay within the KV budget on every write', async () => {
   const h = harness()
   for (let i = 0; i < 55; i++) {

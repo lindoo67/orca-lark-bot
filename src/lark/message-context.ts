@@ -1,8 +1,14 @@
 // Best-effort thread, quoted parent and merge_forward context for a Bot prompt.
 // Every failure degrades to a short note; dispatch to the Bot is never blocked.
-import { extractMessageResources, resolveTimeoutMs, type RequestResourceDownloader } from './file-download'
+import { notifyProgress, extractMessageResources, resolveTimeoutMs, type RequestResourceDownloader } from './file-download'
 import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
 import type { LarkIncomingMessage, LarkMessageItem, LarkTransport } from './types'
+
+export interface ContextStageEvent {
+  phase: 'start' | 'complete' | 'degraded'
+  label: string
+  attachmentCount?: number
+}
 
 export const CONTEXT_LIMITS = {
   /** Nesting levels of merge_forward expanded (top-level forward = depth 1). */
@@ -278,6 +284,7 @@ export async function buildMessageContext(params: {
   transport: LarkTransport
   msg: LarkIncomingMessage
   ownerOpenId?: string
+  onStage?: (stage: ContextStageEvent) => void
   threadSinceCreateTimeMs?: number
   threadSinceMessageId?: string
   excludeMessageIds?: ReadonlySet<string>
@@ -293,7 +300,21 @@ export async function buildMessageContext(params: {
   signal?: AbortSignal
   log?: (msg: string) => void
 }): Promise<MessageContext> {
-  const { transport, msg, downloader, log } = params
+  const { transport, msg, log } = params
+  const stage = (phase: ContextStageEvent['phase'], label: string, attachmentCount?: number): void =>
+    notifyProgress(params.onStage, { phase, label, attachmentCount })
+  stage('start', '正在准备上下文…', extractMessageResources(msg.messageType, msg.rawContent).length)
+  const discovered = new Set<string>()
+  const downloader: RequestResourceDownloader | undefined = params.downloader ? {
+    async resolveMessageAttachments(messageId, messageType, rawContent, signal) {
+      const before = discovered.size
+      for (const resource of extractMessageResources(messageType, rawContent)) {
+        discovered.add(`${messageId}:${resource.type}:${resource.fileKey}`)
+      }
+      if (discovered.size > before) stage('start', '正在准备附件…', discovered.size)
+      return params.downloader!.resolveMessageAttachments(messageId, messageType, rawContent, signal)
+    }
+  } : undefined
   const wantThread = Boolean(msg.threadId && transport.listThreadMessages)
   const wantQuoted = Boolean(msg.parentId)
   const wantForwarded = msg.messageType === 'merge_forward'
@@ -336,6 +357,7 @@ export async function buildMessageContext(params: {
     let threadOmitted = false
     let threadNote: string | undefined
     if (wantThread && !controller.signal.aborted) {
+      stage('start', '正在拉取话题历史…')
       // Reserve time for quoted-parent fallback when thread listing stalls.
       const listingController = new AbortController()
       const listingSignal = AbortSignal.any([controller.signal, listingController.signal])
@@ -388,12 +410,14 @@ export async function buildMessageContext(params: {
             }, Math.max(1, Math.min(3000, effectiveTimeoutMs / 2)))
           })
         ])
+        stage('complete', '话题历史已获取', extractMessageResources(msg.messageType, msg.rawContent).length + fetched.reduce((n, item) => n + extractMessageResources(item.msgType, item.content).length, 0))
         result.fetchedItems = fetched
         const recent = new Set(fetched.slice(-CONTEXT_LIMITS.maxThreadMessages).map((item) => item.messageId))
         threadItems = fetched.filter((item) => recent.has(item.messageId) || item.messageId === msg.rootId || item.messageId === msg.parentId)
         threadOmitted = threadOmitted || threadItems.length < fetched.length
       } catch (err) {
         log?.(`thread message lookup failed for ${msg.messageId}: ${errMsg(err)}`)
+        stage('degraded', '话题历史获取失败，已降级')
         threadNote = '(无法获取话题历史，其余消息已省略)'
       } finally {
         clearTimeout(listingTimer)
@@ -442,9 +466,12 @@ export async function buildMessageContext(params: {
     const parentInThread = (): boolean => threadItems.some((item) => item.messageId === msg.parentId && item.msgType !== 'merge_forward')
     if (wantQuoted && !parentInThread() && !controller.signal.aborted) {
       try {
+        stage('start', '正在拉取引用消息…')
         result.quoted = await renderQuotedTranscript(transport, msg.parentId!, shared)
+        stage('complete', '引用消息已获取')
       } catch (err) {
         if (controller.signal.aborted) return
+        stage('degraded', '引用消息获取失败，已降级')
         log?.(`quoted message lookup failed for ${msg.messageId}: ${errMsg(err)}`)
         result.quoted = `${QUOTED_HEADER}\n(无法获取引用消息内容)`
       }
@@ -469,9 +496,12 @@ export async function buildMessageContext(params: {
     result.thread = renderThread()
     if (wantForwarded && !controller.signal.aborted) {
       try {
+        stage('start', '正在拉取转发历史…')
         result.forwarded = await renderForwardTranscript(transport, msg.messageId, shared)
+        stage('complete', '转发历史已获取')
       } catch (err) {
         if (controller.signal.aborted) return
+        stage('degraded', '转发历史获取失败，已降级')
         log?.(`merge_forward expansion failed for ${msg.messageId}: ${errMsg(err)}`)
         result.forwarded = `${FORWARDED_HEADER}\n(无法展开合并转发内容)`
       }
@@ -539,6 +569,7 @@ export async function buildMessageContext(params: {
       remaining -= (ctx[key] ? Array.from(ctx[key]!).length + 1 : 0)
     }
   }
+  stage(timedOut || controller.signal.aborted ? 'degraded' : 'complete', timedOut || controller.signal.aborted ? '上下文准备超时，已使用可用内容' : '上下文准备完成')
   return ctx
 }
 
