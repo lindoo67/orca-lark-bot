@@ -1082,7 +1082,7 @@ export async function downloadAndSaveResource(options: {
   return downloadAndSaveResourceCore(options)
 }
 
-async function downloadAndSaveResourceCore(
+export async function downloadAndSaveResourceCore(
   options: Parameters<typeof downloadAndSaveResource>[0],
   observer?: (event: Omit<DownloadProgressEvent, 'resourceId'>) => void
 ): Promise<ResourceDownloadOutcome> {

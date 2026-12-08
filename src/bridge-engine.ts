@@ -721,16 +721,7 @@ export class BridgeEngine {
       // Best-effort direct attachments + quoted-parent / merge_forward context (bounded; never blocks dispatch).
       const dlConfig = normalizeFileDownloadConfig(this.getSettings())
       const progressMessageId = this.store.getRequest(requestId)?.progressMessageId
-      const reporter = new PreparationProgress(async (lines, valid) => {
-        await this.withRequestLock(requestId, async () => {
-          const current = this.store.getRequest(requestId)
-          if (!valid() || this.disposeController.signal.aborted || !current || current.outcome ||
-              current.status !== 'received' || !progressMessageId || current.progressMessageId !== progressMessageId) return
-          await transport.patchCard(progressMessageId, this.buildCard(current, {
-            stage: 'preparing', preparationLines: lines
-          }))
-        })
-      }, this.now)
+      const reporter = this.createPreparationReporter(requestId, progressMessageId, transport, 'received')
       this.preparationReporters.set(requestId, reporter)
       const latestThreadId = msg.threadId ?? this.store.getRequest(requestId)?.threadId
       const attachmentConversationKey = latestThreadId && !ownerDm ? buildConversationKey({
@@ -955,18 +946,26 @@ export class BridgeEngine {
     if (!transport || !context) throw new Error('缺少恢复上下文或飞书连接')
     const files = structuredClone(record.oversizedFiles ?? [])
     if (!ignore) {
-      for (const file of files) {
-        if (file.status === 'ready') continue
-        try {
-          if (!file.inputValue) throw new Error('请补充文件链接，或点击忽略继续')
-          const result = await downloadSupplement({ file, settings: this.getSettings(), transport, targetBot: record.targetBot,
-            conversationKey: context.attachmentConversationKey, signal: this.disposeController.signal })
-          file.status = 'ready'; file.error = undefined; file.localPath = result.localPath
-        } catch (err) { file.status = 'failed'; file.error = errText(err).replace(/https?:\/\/\S+/g, '[云文件链接]').replace(/(?:\/[\w.~-]+){2,}/g, '[路径]') }
-        await this.withRequestLock(record.requestId, async () => {
-          const current = this.store.getRequest(record.requestId)
-          if (current?.status === 'resuming' && !current.outcome) await this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: structuredClone(files) }))
-        })
+      const reporter = this.createPreparationReporter(record.requestId, record.progressMessageId, transport, 'resuming')
+      this.preparationReporters.set(record.requestId, reporter)
+      reporter.stage({ phase: 'start', label: '正在补充下载云文件…', attachmentCount: files.filter(f => f.status !== 'ready').length })
+      try {
+        for (const file of files) {
+          if (file.status === 'ready') continue
+          try {
+            if (!file.inputValue) throw new Error('请补充文件链接，或点击忽略继续')
+            const result = await downloadSupplement({ file, settings: this.getSettings(), transport, targetBot: record.targetBot,
+              conversationKey: context.attachmentConversationKey, signal: this.disposeController.signal, onProgress: (ev) => reporter.download(ev) })
+            file.status = 'ready'; file.error = undefined; file.localPath = result.localPath
+          } catch (err) { file.status = 'failed'; file.error = errText(err).replace(/https?:\/\/\S+/g, '[云文件链接]').replace(/(?:\/[\w.~-]+){2,}/g, '[路径]') }
+          await this.withRequestLock(record.requestId, async () => {
+            const current = this.store.getRequest(record.requestId)
+            if (current?.status === 'resuming' && !current.outcome) await this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: structuredClone(files) }))
+          })
+        }
+      } finally {
+        reporter.close()
+        this.preparationReporters.delete(record.requestId)
       }
     }
     const dispatchRecord = await this.withRequestLock(record.requestId, async () => {
@@ -1416,6 +1415,25 @@ export class BridgeEngine {
     return { chatId: ownerState.ownerDmChatId, openId: ownerState.ownerOpenId }
   }
 
+  /** Creates a single-flight preparation reporter scoped to one request and expected status. */
+  private createPreparationReporter(
+    requestId: string,
+    progressMessageId: string | undefined,
+    transport: LarkTransport,
+    expectedStatus: 'received' | 'resuming'
+  ): PreparationProgress {
+    return new PreparationProgress(async (lines, valid) => {
+      await this.withRequestLock(requestId, async () => {
+        const current = this.store.getRequest(requestId)
+        if (!valid() || this.disposeController.signal.aborted || !current || current.outcome ||
+            current.status !== expectedStatus || !progressMessageId || current.progressMessageId !== progressMessageId) return
+        await transport.patchCard(progressMessageId, this.buildCard(current, {
+          stage: 'preparing', preparationLines: lines
+        }))
+      })
+    }, this.now)
+  }
+
   /** Builds a stage card for `record`, adding the source jump-back block for owner-DM replies. */
   private buildCard(
     record: BridgeRequestRecord,
@@ -1426,7 +1444,7 @@ export class BridgeEngine {
       note: [params.note && record.prepNote ? Array.from(record.prepNote).slice(0, 200).join('') : record.prepNote, params.note].filter(Boolean).join('；') || undefined,
       botName: record.targetBot,
       requestId: record.requestId,
-      promptPreview: record.promptText,
+      promptPreview: (record.resumeContext?.decision as { promptText?: string } | undefined)?.promptText ?? record.promptText,
       source: record.ownerDm ? { chatId: record.chatId, domain: this.getSettings().domain } : undefined
     })
   }

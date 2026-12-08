@@ -3,7 +3,7 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve, dirname } from 'node:path'
 import { validateAllowedLocalShareDirs, type BridgeSettings, type OversizedFile } from '../types'
 import { AttachmentManifest, withSessionIO } from './attachment-manifest'
-import { downloadAndSaveResource, FeishuResourceError, ResourceTooLargeError } from './file-download'
+import { downloadAndSaveResourceCore, FeishuResourceError, ResourceTooLargeError, type DownloadProgressEvent } from './file-download'
 import type { LarkResourceStream, LarkTransport } from './types'
 
 export function parseDriveFileLink(input: string): string {
@@ -78,7 +78,7 @@ async function localStream(path: string, allowed: string, maxBytes: number): Pro
   } catch (err) { await handle.close(); throw err }
 }
 export async function downloadSupplement(options: {
-  file: OversizedFile; settings: BridgeSettings; transport: LarkTransport; targetBot: string; conversationKey: string; signal?: AbortSignal
+  file: OversizedFile; settings: BridgeSettings; transport: LarkTransport; targetBot: string; conversationKey: string; signal?: AbortSignal; onProgress?: (event: DownloadProgressEvent) => void
 }): Promise<{ localPath: string }> {
   const { file, settings, transport } = options
   const input = preflightSupplement(file.inputValue ?? '', settings.allowedLocalShareDirs ?? '')
@@ -91,10 +91,11 @@ export async function downloadSupplement(options: {
       return await transport.downloadDriveFile({ fileToken: input.token, maxBytes, signal: params.signal, timeoutMs: settings.fileDownloadTimeoutSec * 1000 })
     } catch (err) { failure = err; throw err }
   } } as unknown as LarkTransport
-  const outcome = await downloadAndSaveResource({ transport: adapter, messageId: file.messageId,
+  const resourceId = `${file.messageId}:${file.resourceType}:${file.fileKey}`
+  const outcome = await downloadAndSaveResourceCore({ transport: adapter, messageId: file.messageId,
     resource: { type: file.resourceType, fileKey: file.fileKey, rawFileName: file.fileName || (input.source === 'local_share' ? basename(input.path) : undefined), kindLabel: '文件' },
     downloadDir: settings.fileDownloadDir, maxBytes, targetBot: options.targetBot, conversationKey: options.conversationKey,
-    timeoutMs: settings.fileDownloadTimeoutSec * 1000, signal: options.signal })
+    timeoutMs: settings.fileDownloadTimeoutSec * 1000, signal: options.signal }, options.onProgress ? (ev) => options.onProgress!({ ...ev, resourceId }) : undefined)
   if (!outcome.ok) throw new Error(failure ? driveErrorMessage(failure) : outcome.reason.includes('超过') ? '超过云文件上限' : '文件下载失败，请重试')
   const now = Date.now()
   const dir = dirname(outcome.localPath)
