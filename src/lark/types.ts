@@ -137,10 +137,40 @@ export interface LarkThreadListResult {
   pageToken?: string
 }
 
+export interface LarkCardAction {
+  eventId: string
+  appId: string
+  tenantKey?: string
+  operatorOpenId: string
+  messageId: string
+  chatId: string
+  tag: string
+  name?: string
+  value: Record<string, unknown>
+  formValue?: Record<string, unknown>
+}
+export interface LarkCardActionResponse {
+  toast?: { type: 'success' | 'info' | 'warning' | 'error'; content: string }
+  card?: { type: 'raw'; data: Record<string, unknown> }
+}
+export type LarkCardActionHandler = (action: LarkCardAction) => Promise<{ response: LarkCardActionResponse; completion?: Promise<unknown> }>
+/** SDK supplies flattened events; direct websocket supplies a schema 2.0 envelope. */
+export function normalizeCardAction(data: unknown): LarkCardAction {
+  const raw = data as Record<string, any>
+  const e = raw.event ?? raw
+  const h = raw.header ?? raw
+  return { eventId: h.event_id ?? '', appId: h.app_id ?? e.app_id ?? '', tenantKey: h.tenant_key,
+    operatorOpenId: e.operator?.open_id ?? e.operator?.operator_id?.open_id ?? '',
+    messageId: e.context?.open_message_id ?? '', chatId: e.context?.open_chat_id ?? '',
+    tag: e.action?.tag ?? '', name: e.action?.name, value: e.action?.value ?? {}, formValue: e.action?.form_value }
+}
 export interface LarkTransport {
+  downloadDriveFile?(params: { fileToken: string; maxBytes?: number; signal?: AbortSignal; timeoutMs?: number | null }): Promise<LarkResourceStream>
+  getDriveFileMeta?(fileToken: string): Promise<{ fileName?: string; sizeBytes?: number }>
+
   listThreadMessages?(params: LarkThreadListParams): Promise<LarkThreadListResult>
   readonly kind: 'direct' | 'node-sdk' | 'mock'
-  start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void>
+  start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler, onCardAction?: import('./types').LarkCardActionHandler): Promise<void>
   stop(): Promise<void>
   getStatus(): LarkTransportStatus
   addReaction(messageId: string, emojiType: string): Promise<string | null>

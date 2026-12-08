@@ -1,6 +1,9 @@
 // The panel <-> worker contract, declared once so src/panel.tsx and src/worker.ts stay typed.
 import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
 
+export type BridgeSettingsKey = keyof BridgeSettings
+export type WorkerUpdateSettings = SettingsPatch
+
 export type SettingsPatch = Partial<
   Pick<
     BridgeSettings,
@@ -17,6 +20,8 @@ export type SettingsPatch = Partial<
     | 'groupReplyMode'
     | 'fileDownloadEnabled'
     | 'fileDownloadDir'
+    | 'cloudFileMaxSizeMb'
+    | 'allowedLocalShareDirs'
     | 'fileMaxSizeMb'
     | 'fileDownloadTimeoutSec'
     | 'fileContextTimeoutSec'

@@ -70,6 +70,9 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     : []
   return {
     ...record,
+    resumeContext: posted ? undefined : record.resumeContext,
+    oversizedFiles: posted ? undefined : record.oversizedFiles,
+    nonce: posted ? undefined : record.nonce,
     prepNote: posted ? undefined : preview(record.prepNote, 300),
     rawText: posted ? '' : preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? '',
     promptText: preview(record.promptText || record.rawText, posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',

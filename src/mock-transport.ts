@@ -127,7 +127,8 @@ export class MockLarkTransport implements LarkTransport {
     return { ...this.status }
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler, onCardAction?: import('./lark/types').LarkCardActionHandler): Promise<void> {
+    this.onCardAction = onCardAction
     this.onMessage = onMessage
     this.onStatus = onStatus
     this.status = {
@@ -154,6 +155,15 @@ export class MockLarkTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
+  private onCardAction?: import('./lark/types').LarkCardActionHandler
+  async simulateCardAction(action: import('./lark/types').LarkCardAction) {
+    if (!this.onCardAction) throw new Error('Card handler not started')
+    return this.onCardAction(action)
+  }
+  async getDriveFileMeta(fileToken: string) { return { fileName: fileToken } }
+  async downloadDriveFile(params: { fileToken: string; maxBytes?: number; signal?: AbortSignal }) {
+    return this.downloadMessageResource({ ...params, messageId: 'drive', fileKey: params.fileToken, type: 'file' })
+  }
   async simulateIncoming(msg: LarkIncomingMessage): Promise<void> {
     this.status = { ...this.status, lastEventAt: Date.now() }
     this.onStatus?.(this.getStatus())

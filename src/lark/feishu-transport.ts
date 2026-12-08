@@ -25,7 +25,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+import { normalizeCardAction, BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
 
 /** Combines the caller's cancellation with a per-request deadline so no Feishu call can hang. */
 function withDeadline(signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal {
@@ -197,6 +197,7 @@ export class FeishuDirectTransport implements LarkTransport {
 
   private botInfo: LarkBotInfo = {}
   private status: LarkTransportStatus
+  private onCardAction?: import('./types').LarkCardActionHandler
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
   private running = false
@@ -241,7 +242,8 @@ export class FeishuDirectTransport implements LarkTransport {
     this.onStatus?.(this.getStatus())
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler, onCardAction?: import('./types').LarkCardActionHandler): Promise<void> {
+    this.onCardAction = onCardAction
     this.onMessage = onMessage
     this.onStatus = onStatus
     if (this.running) return
@@ -417,8 +419,8 @@ export class FeishuDirectTransport implements LarkTransport {
     const startMs = Date.now()
     this.setStatus({ lastEventAt: startMs })
 
-    const sendAck = (code: number): void => {
-      const ackBytes = textEncoder.encode(JSON.stringify({ code, headers: null, data: null }))
+    const sendAck = (code: number, response?: unknown): void => {
+      const ackBytes = textEncoder.encode(JSON.stringify({ code, headers: null, data: response ? Buffer.from(JSON.stringify(response)).toString('base64') : null }))
       const ackFrame: Pbbp2Frame = {
         ...frame,
         headers: [...frame.headers, { key: 'biz_rt', value: String(Date.now() - startMs) }],
@@ -428,6 +430,22 @@ export class FeishuDirectTransport implements LarkTransport {
         ws.send(marshalPbbp2Frame(ackFrame))
       }
     }
+
+    try {
+      const envelope = JSON.parse(textDecoder.decode(payload))
+      if (envelope.header?.event_type === 'card.action.trigger') {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          const result = await Promise.race([
+            this.onCardAction?.(normalizeCardAction(envelope)) ?? Promise.resolve({ response: {}, completion: undefined as Promise<unknown> | undefined }),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Card acceptance timeout')), 2800) })
+          ])
+          sendAck(200, result.response)
+          void result.completion?.catch(err => this.log(String(err)))
+        } catch { sendAck(500) } finally { if (timer) clearTimeout(timer) }
+        return
+      }
+    } catch { sendAck(500); return }
 
     // ACK (within Feishu's 3 s window) only once the bridge has durably accepted the event
     // (Phase 1: local guard / dedupe claim / request record, no network I/O). If that fails, a
@@ -673,6 +691,15 @@ export class FeishuDirectTransport implements LarkTransport {
     return { messageId: data.message_id }
   }
 
+  async downloadDriveFile(params: { fileToken: string; maxBytes?: number; signal?: AbortSignal; timeoutMs?: number | null }): Promise<LarkResourceStream> {
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(params.fileToken)) throw new Error('无效云文件 token')
+    const origin = new URL(this.domain)
+    if (origin.protocol !== 'https:' || origin.username || origin.password || origin.port ||
+        !/(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/.test(origin.hostname) || origin.pathname !== '/') throw new Error('无效 OpenAPI origin')
+    return fetchFeishuMessageResource({ domain: origin.origin, driveFileToken: params.fileToken,
+      getToken: signal => this.getTenantToken(signal), fetchImpl: this.fetchImpl,
+      params: { ...params, messageId: '', fileKey: params.fileToken, type: 'file' } })
+  }
   async downloadMessageResource(params: LarkResourceDownloadParams): Promise<LarkResourceStream> {
     return fetchFeishuMessageResource({
       domain: this.domain,

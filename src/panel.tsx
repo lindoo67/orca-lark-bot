@@ -27,6 +27,7 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   type OrcaNode,
   type PanelContext
 } from 'orca'
@@ -41,6 +42,8 @@ import {
   DEFAULT_FILE_DOWNLOAD_DIR_DISPLAY,
   isDispatchMode,
   isGroupReplyMode,
+  validateAllowedLocalShareDirs,
+  validateCloudFileMaxSizeMb,
   validateFileContextTimeoutSec,
   validateFileDownloadDir,
   validateFileDownloadTimeoutSec,
@@ -71,6 +74,10 @@ const timeoutDraftAtom = atom('timeoutDraft', '')
 const fileDownloadDirDraftAtom = atom('fileDownloadDirDraft', '')
 const fileDownloadDirTouchedAtom = atom<boolean>(false)
 const fileMaxSizeDraftAtom = atom('fileMaxSizeDraft', '')
+const cloudFileMaxSizeDraftAtom = atom('cloudFileMaxSizeDraft', '')
+const cloudFileMaxSizeTouchedAtom = atom<boolean>(false)
+const allowedLocalShareDirsDraftAtom = atom('allowedLocalShareDirsDraft', '')
+const allowedLocalShareDirsTouchedAtom = atom<boolean>(false)
 const fileDownloadTimeoutDraftAtom = atom('fileDownloadTimeoutDraft', '')
 const fileDownloadTimeoutTouchedAtom = atom<boolean>(false)
 const fileContextTimeoutDraftAtom = atom('fileContextTimeoutDraft', '')
@@ -98,6 +105,12 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(fileMaxSizeDraftAtom) && snap.fileMaxSizeMb !== undefined) {
     set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+  }
+  if (!read(cloudFileMaxSizeTouchedAtom) && snap.cloudFileMaxSizeMb !== undefined) {
+    set(cloudFileMaxSizeDraftAtom, String(snap.cloudFileMaxSizeMb))
+  }
+  if (!read(allowedLocalShareDirsTouchedAtom) && snap.allowedLocalShareDirs !== undefined) {
+    set(allowedLocalShareDirsDraftAtom, snap.allowedLocalShareDirs)
   }
   if (!read(fileDownloadTimeoutTouchedAtom) && snap.fileDownloadTimeoutSec !== undefined) {
     set(fileDownloadTimeoutDraftAtom, String(snap.fileDownloadTimeoutSec))
@@ -243,6 +256,30 @@ async function handleSaveFileConfig(): Promise<void> {
     }
     fileMaxSizeMb = maxChecked.value
   }
+  let cloudFileMaxSizeMb: number | undefined
+  if (read(cloudFileMaxSizeTouchedAtom)) {
+    const cloudMaxChecked = validateCloudFileMaxSizeMb(read(cloudFileMaxSizeDraftAtom))
+    if (!cloudMaxChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: '云文件与共享文件大小上限需为 -1、0 或 1–10240 之间的整数 MB（默认 500 MB，填 0 或 -1 表示不限制大小）。'
+      })
+      return
+    }
+    cloudFileMaxSizeMb = cloudMaxChecked.value === 0 ? 0 : cloudMaxChecked.value
+  }
+  let allowedLocalShareDirs: string | undefined
+  if (read(allowedLocalShareDirsTouchedAtom)) {
+    const shareDirsChecked = validateAllowedLocalShareDirs(read(allowedLocalShareDirsDraftAtom))
+    if (!shareDirsChecked.ok) {
+      set(noticeAtom, {
+        tone: 'warning',
+        text: shareDirsChecked.error
+      })
+      return
+    }
+    allowedLocalShareDirs = shareDirsChecked.value
+  }
   const retentionRaw = read(fileRetentionDraftAtom).trim()
   let fileRetentionDays: number | undefined
   if (retentionRaw !== '') {
@@ -283,16 +320,22 @@ async function handleSaveFileConfig(): Promise<void> {
   await runAction('saveFileConfig', async () => {
     const patch: SettingsPatch = { fileDownloadDir: dirChecked.value }
     if (fileMaxSizeMb !== undefined) patch.fileMaxSizeMb = fileMaxSizeMb
+    if (cloudFileMaxSizeMb !== undefined) patch.cloudFileMaxSizeMb = cloudFileMaxSizeMb
+    if (allowedLocalShareDirs !== undefined) patch.allowedLocalShareDirs = allowedLocalShareDirs
     if (fileDownloadTimeoutSec !== undefined) patch.fileDownloadTimeoutSec = fileDownloadTimeoutSec
     if (fileContextTimeoutSec !== undefined) patch.fileContextTimeoutSec = fileContextTimeoutSec
     if (fileRetentionDays !== undefined) patch.fileRetentionDays = fileRetentionDays
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
     set(fileDownloadDirTouchedAtom, false)
+    set(cloudFileMaxSizeTouchedAtom, false)
+    set(allowedLocalShareDirsTouchedAtom, false)
     set(fileDownloadTimeoutTouchedAtom, false)
     set(fileContextTimeoutTouchedAtom, false)
     set(fileDownloadDirDraftAtom, snap.fileDownloadDir)
     set(fileMaxSizeDraftAtom, String(snap.fileMaxSizeMb))
+    set(cloudFileMaxSizeDraftAtom, String(snap.cloudFileMaxSizeMb))
+    set(allowedLocalShareDirsDraftAtom, snap.allowedLocalShareDirs)
     set(fileDownloadTimeoutDraftAtom, String(snap.fileDownloadTimeoutSec))
     set(fileContextTimeoutDraftAtom, String(snap.fileContextTimeoutSec))
     set(fileRetentionDraftAtom, String(snap.fileRetentionDays))
@@ -710,6 +753,8 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
 export function setup(ctx: PanelContext): void {
   set(orcaCliPathTouchedAtom, false)
   set(fileDownloadDirTouchedAtom, false)
+  set(cloudFileMaxSizeTouchedAtom, false)
+  set(allowedLocalShareDirsTouchedAtom, false)
   set(fileDownloadTimeoutTouchedAtom, false)
   set(fileContextTimeoutTouchedAtom, false)
   ctx.subscriptions.push(
@@ -960,6 +1005,25 @@ export default function LarkBotPanel() {
             onChange={(val) => set(fileMaxSizeDraftAtom, val)}
           />
           <Input
+            label="Cloud / Share Max Size (MB)"
+            placeholder="500（0 或 -1 表示不限）"
+            value={read(cloudFileMaxSizeDraftAtom)}
+            onChange={(val) => {
+              set(cloudFileMaxSizeTouchedAtom, true)
+              set(cloudFileMaxSizeDraftAtom, val)
+            }}
+          />
+          <Textarea
+            label="Allowed Local Share Dirs"
+            rows={2}
+            placeholder="默认留空禁用本机共享路径；填写逗号或换行分隔的绝对目录白名单（如 /data/share-data）"
+            value={read(allowedLocalShareDirsDraftAtom)}
+            onChange={(val) => {
+              set(allowedLocalShareDirsTouchedAtom, true)
+              set(allowedLocalShareDirsDraftAtom, val)
+            }}
+          />
+          <Input
             label="Single File Timeout (s)"
             placeholder="120（0 或 -1 表示不限时）"
             value={read(fileDownloadTimeoutDraftAtom)}
@@ -984,7 +1048,7 @@ export default function LarkBotPanel() {
             onChange={(val) => set(fileRetentionDraftAtom, val)}
           />
           <Text size="xs" muted>
-            附件按 Bot / 会话分层隔离，保留原文件名（同会话重名自动加序号后缀）并设为 0444 只读权限；单文件与上下文下载超时填 0 或 -1 表示不限制时间；保留天数填 0 关闭自动清理（清理仅作用于插件受管的 lark-* 目录与文件）。
+            附件按 Bot / 会话分层隔离，保留原文件名（同会话重名自动加序号后缀）并设为 0444 只读权限；云文件与共享文件大小上限填 0 或 -1 表示不限制大小；本机共享目录白名单默认留空禁用本机路径（仅支持飞书云文件链接）；单文件与上下文下载超时填 0 或 -1 表示不限制时间；保留天数填 0 关闭自动清理（清理仅作用于插件受管的 lark-* 目录与文件）。
           </Text>
           <Row gap="xs">
             <Button

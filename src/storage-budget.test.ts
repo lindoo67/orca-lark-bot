@@ -27,6 +27,7 @@ const SETTINGS: BridgeSettings = {
   groupReplyMode: 'in-place',
   fileDownloadEnabled: true,
   fileDownloadDir: '',
+  cloudFileMaxSizeMb: 500, allowedLocalShareDirs: '',
   fileMaxSizeMb: 20,
   fileDownloadTimeoutSec: 120,
   fileContextTimeoutSec: 180,

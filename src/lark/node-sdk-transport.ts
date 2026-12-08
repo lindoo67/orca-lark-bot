@@ -20,7 +20,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+import { normalizeCardAction, BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
 
 interface SdkResponse<T> {
   code?: number
@@ -122,7 +122,7 @@ interface LarkNodeSdkModule {
     close?(): Promise<void> | void
   }
   EventDispatcher?: new (opts: Record<string, unknown>) => {
-    register(handlers: Record<string, (data: unknown) => Promise<void> | void>): unknown
+    register(handlers: Record<string, (data: unknown) => Promise<unknown> | unknown>): unknown
   }
 }
 
@@ -224,7 +224,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     }
   }
 
-  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
+  async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler, onCardAction?: import('./types').LarkCardActionHandler): Promise<void> {
     this.onStatus = onStatus
     if (!this.sdk.WSClient || !this.sdk.EventDispatcher) {
       throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
@@ -281,6 +281,18 @@ export class FeishuNodeSdkTransport implements LarkTransport {
         void accepted?.completion?.catch((err: unknown) => {
           this.log(`node-sdk message processing error: ${err instanceof Error ? err.message : String(err)}`)
         })
+      },
+      'card.action.trigger': async (data: unknown) => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          // Rejection makes the SDK ACK 500 and request redelivery, as on the direct adapter.
+          const result = await Promise.race([
+            onCardAction?.(normalizeCardAction(data)),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Card acceptance timeout')), 2800) })
+          ])
+          void result?.completion?.catch(err => this.log(String(err)))
+          return result?.response
+        } finally { if (timer) clearTimeout(timer) }
       }
     })
 
@@ -454,6 +466,15 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     return { messageId }
   }
 
+  async downloadDriveFile(params: { fileToken: string; maxBytes?: number; signal?: AbortSignal; timeoutMs?: number | null }): Promise<LarkResourceStream> {
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(params.fileToken)) throw new Error('无效云文件 token')
+    const origin = new URL(this.domain)
+    if (origin.protocol !== 'https:' || origin.username || origin.password || origin.port ||
+        !/(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/.test(origin.hostname) || origin.pathname !== '/') throw new Error('无效 OpenAPI origin')
+    return fetchFeishuMessageResource({ domain: origin.origin, driveFileToken: params.fileToken,
+      getToken: signal => this.getTenantToken(signal), fetchImpl: this.fetchImpl,
+      params: { ...params, messageId: '', fileKey: params.fileToken, type: 'file' } })
+  }
   async downloadMessageResource(params: LarkResourceDownloadParams): Promise<LarkResourceStream> {
     return fetchFeishuMessageResource({
       domain: this.domain.replace(/\/+$/, ''),

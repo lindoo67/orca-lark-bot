@@ -47,6 +47,8 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     groupReplyMode: 'in-place',
     fileDownloadEnabled: true,
     fileDownloadDir: '',
+    cloudFileMaxSizeMb: 500,
+    allowedLocalShareDirs: '',
     fileMaxSizeMb: 20,
     fileDownloadTimeoutSec: 120,
     fileContextTimeoutSec: 180,
@@ -537,6 +539,8 @@ test('file download card displays defaults, validates path/size/retention client
   assert.ok(view.find({ text: /0444 只读权限/ }))
   assert.equal(view.valueOf({ label: 'Download Directory' }), '')
   assert.equal(view.valueOf({ label: 'Max File Size (MB)' }), '20')
+  assert.equal(view.valueOf({ label: 'Cloud / Share Max Size (MB)' }), '500')
+  assert.equal(view.valueOf({ label: 'Allowed Local Share Dirs' }), '')
   assert.equal(view.valueOf({ label: 'Single File Timeout (s)' }), '120')
   assert.equal(view.valueOf({ label: 'Context Download Timeout (s)' }), '180')
   assert.equal(view.valueOf({ label: 'File Retention (days)' }), '7')
@@ -589,6 +593,104 @@ test('file download card displays defaults, validates path/size/retention client
   })
   assert.equal(view.valueOf({ label: 'Single File Timeout (s)' }), '0')
   assert.equal(view.valueOf({ label: 'Context Download Timeout (s)' }), '-1')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('cloudFileMaxSizeMb and allowedLocalShareDirs render defaults, validate client-side, and persist via bridge.updateSettings', async () => {
+  let state = makeSnapshot()
+  const patches: unknown[] = []
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch } as typeof state
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.equal(view.valueOf({ label: 'Cloud / Share Max Size (MB)' }), '500')
+  assert.equal(view.valueOf({ label: 'Allowed Local Share Dirs' }), '')
+
+  // Out-of-range or non-integer cloudFileMaxSizeMb is rejected in panel before calling worker.
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '-2', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 0)
+  assert.ok(view.find({ text: /1–10240/ }))
+
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '20000', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 0)
+
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '1.5', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 0)
+
+  // Valid unlimited values (0 and -1) and bounded values (1..10240) save cleanly.
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '0', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    cloudFileMaxSizeMb: 0,
+    fileRetentionDays: 7
+  })
+  assert.equal(view.valueOf({ label: 'Cloud / Share Max Size (MB)' }), '0')
+
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '-1', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    cloudFileMaxSizeMb: -1,
+    fileRetentionDays: 7
+  })
+  assert.equal(view.valueOf({ label: 'Cloud / Share Max Size (MB)' }), '-1')
+
+  // Relative path, "..", or system root in allowedLocalShareDirs is rejected in panel.
+  await view.type({ label: 'Allowed Local Share Dirs' }, 'relative/share', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 2)
+  assert.ok(view.find({ text: /绝对目录/ }))
+
+  await view.type({ label: 'Allowed Local Share Dirs' }, '/data/../etc', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 2)
+
+  await view.type({ label: 'Allowed Local Share Dirs' }, '/etc', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.equal(patches.length, 2)
+
+  // Comma or newline separated absolute directories normalize and save cleanly alongside cloudFileMaxSizeMb.
+  await view.type({ label: 'Cloud / Share Max Size (MB)' }, '2048', { replace: true })
+  await view.type({ label: 'Allowed Local Share Dirs' }, '/data/share-data, /mnt/logs', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    cloudFileMaxSizeMb: 2048,
+    allowedLocalShareDirs: '/data/share-data\n/mnt/logs',
+    fileRetentionDays: 7
+  })
+  assert.equal(view.valueOf({ label: 'Cloud / Share Max Size (MB)' }), '2048')
+  assert.equal(view.valueOf({ label: 'Allowed Local Share Dirs' }), '/data/share-data\n/mnt/logs')
+
+  // Clearing allowedLocalShareDirs resets back to empty string (disabled).
+  await view.type({ label: 'Allowed Local Share Dirs' }, '', { replace: true })
+  await view.press({ text: '保存附件配置' })
+  assert.deepEqual(patches.at(-1), {
+    fileDownloadDir: '',
+    fileMaxSizeMb: 20,
+    allowedLocalShareDirs: '',
+    fileRetentionDays: 7
+  })
+  assert.equal(view.valueOf({ label: 'Allowed Local Share Dirs' }), '')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

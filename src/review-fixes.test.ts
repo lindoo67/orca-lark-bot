@@ -45,6 +45,7 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     groupReplyMode: 'owner-dm',
     fileDownloadEnabled: true,
     fileDownloadDir: '',
+    cloudFileMaxSizeMb: 500, allowedLocalShareDirs: '',
     fileMaxSizeMb: 20,
     fileDownloadTimeoutSec: 120,
     fileContextTimeoutSec: 180,
@@ -150,8 +151,14 @@ test('preparation oversized attachment note persists into working and final Owne
     }))
     const record = h.store.getRequest(result.requestId!)!
     assert.ok(record.prepNote?.includes('超过'))
+    assert.equal(record.status, 'awaiting_input')
+    assert.ok(JSON.stringify(h.transport.cardPatches.at(-1)?.card).includes('WAITING_INPUT'))
+    const resumed = await h.engine.handleCardAction({ eventId: 'ignore', appId: 'cli_test', operatorOpenId: OWNER,
+      messageId: record.progressMessageId!, chatId: OWNER_DM, tag: 'button',
+      value: { requestId: record.requestId, nonce: record.nonce, revision: record.revision, action: 'ignore_continue' } })
+    await resumed.completion
     assert.ok(JSON.stringify(h.transport.cardPatches.at(-1)?.card).includes('准备提示'))
-    assert.ok(!h.transport.cardPatches.some((p) => JSON.stringify(p.card).includes('PREPARING')), 'small request never flashes preparing')
+    assert.equal(h.dispatched.length, 1)
     await h.engine.handleBotComplete({ requestId: record.requestId, answer: '完成' })
     assert.ok(JSON.stringify(h.transport.cardPatches.at(-1)?.card).includes('准备提示'))
     assert.equal(h.store.getRequest(record.requestId)?.status, 'posted')

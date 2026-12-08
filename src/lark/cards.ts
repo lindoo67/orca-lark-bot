@@ -18,6 +18,27 @@ export const CARD_TEXT_LIMITS = {
 } as const
 const encoder = new TextEncoder()
 
+export function buildWaitingInputCard(record: import('../types').BridgeRequestRecord): Record<string, unknown> {
+  const value = (action: string) => ({ action, requestId: record.requestId, nonce: record.nonce, revision: record.revision })
+  const button = (label: string, action: string, submit = false): Record<string, unknown> => ({
+    tag: 'button', text: { tag: 'plain_text', content: label }, type: submit ? 'primary' : 'default',
+    ...(submit ? { form_action_type: 'submit', name: 'submit_links' } : {}), behaviors: [{ type: 'callback', value: value(action) }]
+  })
+  const safe = (text: string) => truncateUtf8(text.replace(/https?:\/\/\S+/g, '[云文件链接]').replace(/(?:\/[\w.~-]+){2,}/g, '[路径]').replace(/[<>]/g, ''), 300)
+  const elements: Record<string, unknown>[] = []
+  for (const file of record.oversizedFiles ?? []) {
+    const size = file.actualBytes === undefined ? '未知大小' : `${(file.actualBytes / 1048576).toFixed(1)} MB`
+    elements.push({ tag: 'markdown', content: `${safe(file.fileName)} · ${size} / 上限 ${(file.maxBytes / 1048576).toFixed(0)} MB · ${safe(file.location)}\n${file.status === 'ready' ? '✅ 已就绪' : file.error ? `<font color="red">${safe(file.error)}</font>` : '请提供飞书云文件链接或白名单共享文件路径'}` })
+    if (file.status !== 'ready') elements.push({ tag: 'input', name: `f_${file.slot}`, required: false,
+      placeholder: { tag: 'plain_text', content: '飞书云文件链接 / 白名单共享文件路径' }, default_value: truncateUtf8(file.inputValue ?? '', 1000) })
+  }
+  elements.push(button('继续执行', 'submit_links', true))
+  const card: Record<string, unknown> = { schema: '2.0', header: { template: 'orange', title: { tag: 'plain_text', content: '等待补充超限文件 · WAITING_INPUT' } },
+    body: { elements: [{ tag: 'form', name: 'oversized_files', elements }, button('忽略超限文件直接执行', 'ignore_continue'), button('取消任务', 'cancel')] } }
+  if (jsonByteLength(card) > MAX_CARD_BYTES) throw new Error('等待输入卡片超过大小限制')
+  return card
+}
+
 /** UTF-8 byte length of the JSON-serialized value. */
 export function jsonByteLength(value: unknown): number {
   return encoder.encode(JSON.stringify(value)).length

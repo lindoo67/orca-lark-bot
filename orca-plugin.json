@@ -212,6 +212,24 @@
         "maximum": 100
       },
       {
+        "key": "cloudFileMaxSizeMb",
+        "title": "云文件与共享文件大小上限 (MB)",
+        "description": "用于通过超限附件卡片补充下载飞书云文件或本机共享文件的单文件大小上限（MB，合法范围 1–10240，默认 500；填 0 或 -1 表示不限制大小）。",
+        "type": "integer",
+        "default": 500,
+        "minimum": -1,
+        "maximum": 10240
+      },
+      {
+        "key": "allowedLocalShareDirs",
+        "title": "本机共享目录白名单",
+        "description": "默认留空禁用本机路径（仅支持飞书云文件链接）；填写逗号或换行分隔的绝对目录白名单（如 /data/share-data，不可含 .. 或控制字符）后，才允许在超限卡片输入本地共享路径。",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "/data/share-data\n/mnt/shared"
+      },
+      {
         "key": "fileDownloadTimeoutSec",
         "title": "Single File Download Timeout (seconds)",
         "description": "Single-file attachment download timeout in seconds (-1–3600, default 120). Set 0 or -1 for no time limit on single-file downloads.",

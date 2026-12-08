@@ -3,7 +3,37 @@ export const DEFAULT_REQUEST_TIMEOUT_SEC = 600
 export const MIN_REQUEST_TIMEOUT_SEC = 5
 export const MAX_REQUEST_TIMEOUT_SEC = 3600
 
-/** Default single-file download limit in MiB (Feishu IM resource API supports up to 100 MB). */
+/** Supplemental cloud/share file limit in MiB; 0 and -1 disable the limit. */
+export const DEFAULT_CLOUD_FILE_MAX_SIZE_MB = 500
+export function validateCloudFileMaxSizeMb(value: unknown): { ok: true; value: number } | { ok: false; error: string } {
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value
+  return typeof n === 'number' && Number.isInteger(n) && n >= -1 && n <= 10240
+    ? { ok: true, value: n } : { ok: false, error: 'cloudFileMaxSizeMb 必须为 -1、0 或 1..10240 MB' }
+}
+export function validateAllowedLocalShareDirs(value: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof value !== 'string' || /[\u0000-\u0009\u000b-\u001f\u007f]/.test(value)) return { ok: false, error: '共享目录白名单不可包含控制字符' }
+  const dirs = value.split(/[,\n]/).map(v => v.trim()).filter(Boolean)
+  const normalized: string[] = []
+  for (const dir of dirs) {
+    if (!(dir.startsWith('/') || /^[A-Za-z]:[\\/]/.test(dir)) || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(dir)) {
+      return { ok: false, error: '共享目录必须为绝对目录，禁止系统根目录和 ..' }
+    }
+    // Keep this normalization browser-safe: types.ts is also imported by the panel.
+    // Absolute paths need no cwd resolution; removing empty and dot segments normalizes them.
+    const portable = dir.replace(/\\/g, '/')
+    const drive = /^[A-Za-z]:\//.test(portable) ? portable.slice(0, 2) : ''
+    const segments = portable.slice(drive.length).split('/').filter(part => part && part !== '.')
+    const path = `${drive}/${segments.join('/')}`
+    if (segments.length === 0 || /^\/(?:etc|proc|sys|dev|root|boot|bin|sbin|lib|lib64|usr|var|home|tmp)$/i.test(path) ||
+        segments.some(part => /^(?:\.orca|\.ssh|\.gnupg)$/i.test(part)) ||
+        segments.some((part, index) => part.toLowerCase() === '.config' && segments[index + 1]?.toLowerCase() === 'orca')) {
+      return { ok: false, error: '共享目录禁止系统根目录及 Orca、SSH、GnuPG 敏感目录' }
+    }
+    normalized.push(path)
+  }
+  return { ok: true, value: normalized.join('\n') }
+}
+/** Default single-file IM download limit in MiB. */
 export const DEFAULT_FILE_MAX_SIZE_MB = 20
 export const MIN_FILE_MAX_SIZE_MB = 1
 export const MAX_FILE_MAX_SIZE_MB = 100
@@ -179,6 +209,8 @@ export function validateOrcaCliPath(
 }
 
 export type BridgeRequestStatus =
+  | 'awaiting_input'
+  | 'resuming'
   | 'received'
   | 'dispatched'
   | 'completed'
@@ -240,7 +272,11 @@ export interface BridgeSettings {
   fileDownloadEnabled: boolean
   /** Custom absolute download directory; empty string uses `~/.orca-lark-bot-bridge/downloads`. */
   fileDownloadDir: string
-  /** Per-file download ceiling in MiB (1..100, default 20). */
+  /** Supplemental cloud/share ceiling in MiB (-1/0 unlimited, default 500). */
+  cloudFileMaxSizeMb: number
+  /** Comma/newline separated absolute directory whitelist; empty disables local paths. */
+  allowedLocalShareDirs: string
+  /** Per-file IM download ceiling in MiB (1..100, default 20). */
   fileMaxSizeMb: number
   /** Single-file download timeout in seconds (-1..3600, default 120; 0 or -1 disables timeout). */
   fileDownloadTimeoutSec: number
@@ -274,7 +310,28 @@ export interface ProgressEntry {
   text: string
 }
 
+export interface OversizedFile {
+  slot: number
+  messageId: string
+  resourceType: 'file' | 'image'
+  fileKey: string
+  fileName: string
+  actualBytes?: number
+  maxBytes: number
+  kindLabel: string
+  location: string
+  status?: 'ready' | 'failed'
+  inputValue?: string
+  error?: string
+  localPath?: string
+}
 export interface BridgeRequestRecord {
+  waitDeadlineAt?: number
+  revision?: number
+  nonce?: string
+  oversizedFiles?: OversizedFile[]
+  resumeContext?: { frozenPrompt: string; msg: import('./lark/types').LarkIncomingMessage; decision: Record<string, unknown>; attachmentConversationKey: string; sessionAliasKeys: string[]; fetchedItems: {createTimeMs: number; messageId: string}[] }
+
   requestId: string
   /** Absent on records persisted before proactive notify existed; treated as `request`. */
   kind?: BridgeRecordKind
@@ -473,6 +530,8 @@ export interface BridgeSnapshot {
   groupReplyMode: GroupReplyMode
   fileDownloadEnabled: boolean
   fileDownloadDir: string
+  cloudFileMaxSizeMb: number
+  allowedLocalShareDirs: string
   fileMaxSizeMb: number
   fileDownloadTimeoutSec: number
   fileContextTimeoutSec: number

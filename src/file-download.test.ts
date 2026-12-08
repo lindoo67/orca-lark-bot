@@ -944,6 +944,15 @@ test('degrades gracefully without blocking dispatch on missing im:resource permi
     '[文件: audit.log]\n[附件未下载: 缺少飞书 im:resource 权限，请在开放平台开通并发布版本]'
   )
 
+  const ignoreOversized = async () => {
+    const patch = transport.cardPatches.at(-1)!
+    assert.ok(JSON.stringify(patch.card).includes('WAITING_INPUT'))
+    const body = patch.card.body as { elements: Record<string, unknown>[] }
+    const btn = body.elements[1] as { behaviors: { value: Record<string, unknown> }[] }
+    const result = await transport.simulateCardAction({ eventId: 'ignore', appId: 'cli_team_app', operatorOpenId: 'ou_owner',
+      messageId: patch.messageId, chatId: 'oc_owner_dm', tag: 'button', value: btn.behaviors[0].value })
+    await result.completion
+  }
   // 2) Declared Content-Length exceeds 1 MB limit -> aborted before creating any file.
   transport.resourceLookup.set('om_big_hdr:file_big_hdr', {
     data: 'x',
@@ -957,6 +966,8 @@ test('degrades gracefully without blocking dispatch on missing im:resource permi
       text: '[文件: core.dmp]'
     })
   )
+  assert.equal(dispatched.length, 1)
+  await ignoreOversized()
   assert.equal(dispatched.length, 2)
   assert.equal(
     dispatched[1].payload.text,
@@ -977,6 +988,8 @@ test('degrades gracefully without blocking dispatch on missing im:resource permi
       text: '[文件: infinite.log]'
     })
   )
+  assert.equal(dispatched.length, 2)
+  await ignoreOversized()
   assert.equal(dispatched.length, 3)
   assert.equal(
     dispatched[2].payload.text,

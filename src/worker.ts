@@ -29,6 +29,9 @@ import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_FILE_CONTEXT_TIMEOUT_SEC,
   DEFAULT_FILE_DOWNLOAD_TIMEOUT_SEC,
+  DEFAULT_CLOUD_FILE_MAX_SIZE_MB,
+  validateCloudFileMaxSizeMb,
+  validateAllowedLocalShareDirs,
   DEFAULT_FILE_MAX_SIZE_MB,
   DEFAULT_FILE_RETENTION_DAYS,
   DEFAULT_REQUEST_TIMEOUT_SEC,
@@ -166,6 +169,8 @@ export function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
     fileDownloadEnabled: readBoolean(raw, 'fileDownloadEnabled', true),
     fileDownloadDir: rawDir.ok ? rawDir.value : '',
+    cloudFileMaxSizeMb: (() => { const v = validateCloudFileMaxSizeMb(raw.cloudFileMaxSizeMb ?? DEFAULT_CLOUD_FILE_MAX_SIZE_MB); return v.ok ? v.value : DEFAULT_CLOUD_FILE_MAX_SIZE_MB })(),
+    allowedLocalShareDirs: (() => { const v = validateAllowedLocalShareDirs(raw.allowedLocalShareDirs ?? ''); return v.ok ? v.value : '' })(),
     fileMaxSizeMb: clampInt(
       readNumber(raw, 'fileMaxSizeMb', DEFAULT_FILE_MAX_SIZE_MB),
       MIN_FILE_MAX_SIZE_MB,
@@ -618,7 +623,8 @@ export class BridgeWorkerController {
         (msg) => this.engine.acceptIncomingMessage(msg),
         (status) => {
           if (this.transport === transport) this.applyTransportStatus(status)
-        }
+        },
+        action => this.engine.handleCardAction(action)
       )
 
       this.transportStatus = transport.getStatus()
@@ -727,6 +733,10 @@ export class BridgeWorkerController {
       if (!checked.ok) throw new Error(checked.error)
       fileDownloadDir = checked.value
     }
+    const cloud = patch.cloudFileMaxSizeMb === undefined ? undefined : validateCloudFileMaxSizeMb(patch.cloudFileMaxSizeMb)
+    const shares = patch.allowedLocalShareDirs === undefined ? undefined : validateAllowedLocalShareDirs(patch.allowedLocalShareDirs)
+    if (cloud && !cloud.ok) throw new Error(cloud.error)
+    if (shares && !shares.ok) throw new Error(shares.error)
     let fileMaxSizeMb: number | undefined
     if (patch.fileMaxSizeMb !== undefined) {
       const checked = validateFileMaxSizeMb(patch.fileMaxSizeMb)
@@ -780,6 +790,8 @@ export class BridgeWorkerController {
       if (fileDownloadDir !== undefined) {
         await this.orca.settings.set('fileDownloadDir', fileDownloadDir)
       }
+      if (cloud?.ok) await this.orca.settings.set('cloudFileMaxSizeMb', cloud.value)
+      if (shares?.ok) await this.orca.settings.set('allowedLocalShareDirs', shares.value)
       if (fileMaxSizeMb !== undefined) {
         await this.orca.settings.set('fileMaxSizeMb', fileMaxSizeMb)
       }

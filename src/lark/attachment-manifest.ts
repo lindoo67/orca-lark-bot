@@ -16,6 +16,8 @@ const openHost = async (path: string, mode: number | string, permissions?: numbe
   await open(path, mode, permissions) as unknown as HostHandle
 
 export interface AttachmentEntry {
+  source?: 'im' | 'drive' | 'local_share'
+  driveFileToken?: string
   messageId: string
   resourceType: string
   fileKey: string
@@ -119,7 +121,7 @@ export class AttachmentManifest {
         entry.status !== 'cached' || !validAttachmentFileName(entry.fileName) ||
         !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 0 ||
         (entry.expiresAtMs !== undefined && entry.expiresAtMs <= nowMs) ||
-        (maxBytes !== undefined && entry.sizeBytes > maxBytes)) throw new Error('Invalid attachment')
+        (entry.source !== 'drive' && entry.source !== 'local_share' && maxBytes !== undefined && entry.sizeBytes > maxBytes)) throw new Error('Invalid attachment')
       const path = join(this.realSessionDir, entry.fileName)
       assertContainedInDir(this.realSessionDir, path)
       const stat = await lstat(path)

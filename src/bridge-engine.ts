@@ -10,13 +10,14 @@ import {
   parseAllowedChatIds,
   type NotifyTargetDecision
 } from './guard'
-import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
+import { buildWaitingInputCard, buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
 import {
   createRequestResourceDownloader,
   FILE_CONTEXT_TIMEOUT_MS,
   normalizeFileDownloadConfig
 } from './lark/file-download'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
+import { downloadSupplement, preflightSupplement } from './lark/drive-download'
 import { PreparationProgress } from './lark/preparation-progress'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
 import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
@@ -147,7 +148,11 @@ export class BridgeEngine {
     await this.store.load()
     const currentNow = this.now()
     for (const req of this.store.listAllRequests()) {
-      if (req.status === 'dispatched' || req.status === 'received') {
+      if (req.status === 'resuming') {
+        await this.store.updateRequest(req.requestId, cur => ({ ...cur, status: 'awaiting_input', revision: (cur.revision ?? 0) + 1, nonce: randomUUID(),
+          oversizedFiles: cur.oversizedFiles?.map(f => f.status === 'ready' ? f : { ...f, status: 'failed', error: '下载被重启中断，请重试' }) }))
+      }
+      if (req.status === 'awaiting_input' || req.status === 'resuming' || req.status === 'dispatched' || req.status === 'received') {
         if (req.deadlineAt <= currentNow) {
           await this.handleTimeout(req.requestId)
         } else {
@@ -237,7 +242,7 @@ export class BridgeEngine {
         continue
       }
       totalRequests++
-      if (r.status === 'received' || r.status === 'dispatched') inFlight++
+      if (r.status === 'awaiting_input' || r.status === 'resuming' || r.status === 'received' || r.status === 'dispatched') inFlight++
       else if (r.outcome === 'completed') completed++
       else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
         failedOrTimeout++
@@ -264,6 +269,8 @@ export class BridgeEngine {
       groupReplyMode: settings.groupReplyMode,
       fileDownloadEnabled: settings.fileDownloadEnabled,
       fileDownloadDir: settings.fileDownloadDir,
+      cloudFileMaxSizeMb: settings.cloudFileMaxSizeMb ?? 500,
+      allowedLocalShareDirs: settings.allowedLocalShareDirs ?? '',
       fileMaxSizeMb: settings.fileMaxSizeMb,
       fileDownloadTimeoutSec: settings.fileDownloadTimeoutSec,
       fileContextTimeoutSec: settings.fileContextTimeoutSec,
@@ -630,6 +637,8 @@ export class BridgeEngine {
     let fetchedItems: { createTimeMs: number; messageId: string }[] = []
     let priorWatermark: { lastSyncedCreateTimeMs?: number; lastSyncedMessageId?: string } | undefined
     let promptForBot = decision.promptText
+    let oversizedFiles: import('./types').OversizedFile[] = []
+    let attachmentKey = conv.conversationKey
     if (transport) {
       await this.withRequestLock(requestId, async () => {
         if (this.isSettled(requestId)) return
@@ -729,6 +738,7 @@ export class BridgeEngine {
         chatId: msg.chatId, chatType: msg.chatType, threadId: latestThreadId,
         rootId: msg.rootId, messageId: msg.messageId
       }).conversationKey : conv.conversationKey
+      attachmentKey = attachmentConversationKey
       const downloader = createRequestResourceDownloader({
         transport,
         config: dlConfig,
@@ -760,6 +770,7 @@ export class BridgeEngine {
           signal: this.disposeController.signal,
           log: this.log
         })
+        oversizedFiles = context.oversized ?? []
         fetchedItems = context.fetchedItems ?? []
         promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
       } finally {
@@ -774,6 +785,30 @@ export class BridgeEngine {
       }
     }
 
+    if (oversizedFiles.length) {
+      await this.withRequestLock(requestId, async () => {
+        if (this.isSettled(requestId)) return
+        const waitDeadlineAt = this.now() + 30 * 60 * 1000
+        const waiting = await this.store.updateRequest(requestId, cur => ({ ...cur, status: 'awaiting_input',
+          waitDeadlineAt, deadlineAt: waitDeadlineAt, revision: 1, nonce: randomUUID(), promptText: promptForBot,
+          oversizedFiles, resumeContext: { frozenPrompt: promptForBot, msg, decision, attachmentConversationKey: attachmentKey, sessionAliasKeys, fetchedItems } }))
+        this.preparingRequestIds.delete(requestId)
+        this.scheduleTimeout(requestId, waitDeadlineAt - this.now())
+        if (waiting?.progressMessageId && transport) await transport.patchCard(waiting.progressMessageId, buildWaitingInputCard(waiting))
+      })
+      this.emitSnapshot()
+      return { handled: true, reason: 'awaiting_input', requestId }
+    }
+    return this.dispatchPrepared({ ...input, promptForBot, sessionAliasKeys, fetchedItems })
+  }
+
+  private async dispatchPrepared(input: {
+    msg: LarkIncomingMessage; decision: DispatchDecision; record: BridgeRequestRecord; transport: LarkTransport | null;
+    timeoutMs: number; conv: { conversationKey: string }; currentNow: number;
+    promptForBot: string; sessionAliasKeys: string[]; fetchedItems: { createTimeMs: number; messageId: string }[]
+  }): Promise<IncomingResult> {
+    const { msg, decision, record, transport, timeoutMs, conv, currentNow, promptForBot, sessionAliasKeys, fetchedItems } = input
+    const { requestId, targetBot } = record
     // Never wake the Bot for a request that was settled meanwhile. Checked in the request queue,
     // so a terminal transition queued before this point has fully committed.
     if (await this.withRequestLock(requestId, async () => this.disposeController.signal.aborted || this.isSettled(requestId))) {
@@ -833,7 +868,7 @@ export class BridgeEngine {
       if (!current || current.outcome || current.status === 'posted') return
       // An early progress callback may already have moved it to `dispatched` and patched its
       // card: still start the response window, but keep that newer progress card.
-      const wasReceived = current.status === 'received'
+      const wasReceived = current.status === 'received' || current.status === 'resuming'
       const updated = await this.store.updateRequest(requestId, (cur) => ({
         ...cur,
         status: 'dispatched',
@@ -859,6 +894,98 @@ export class BridgeEngine {
 
     this.emitSnapshot()
     return { handled: true, reason: 'dispatched', requestId }
+  }
+
+  async handleCardAction(action: import('./lark/types').LarkCardAction): Promise<{ response: import('./lark/types').LarkCardActionResponse; completion?: Promise<unknown> }> {
+    await this.store.load()
+    const requestId = typeof action.value.requestId === 'string' ? action.value.requestId : ''
+    const reject = (content: string) => ({ response: { toast: { type: 'error' as const, content } } })
+    return this.withRequestLock(requestId, async () => {
+      const record = this.store.getRequest(requestId)
+      if (action.operatorOpenId !== this.store.getOwnerState().ownerOpenId || !action.operatorOpenId) return reject('仅 Owner 可操作此任务')
+      if (!record || action.appId !== this.getSettings().appId || action.messageId !== record.progressMessageId ||
+          action.chatId !== (record.ownerDm?.chatId ?? record.chatId) || !record.nonce || action.value.nonce !== record.nonce || action.value.revision !== record.revision ||
+          record.outcome || record.status !== 'awaiting_input' || (record.waitDeadlineAt ?? 0) <= this.now()) return reject('此按钮已失效，请使用最新卡片')
+      const kind = action.value.action
+      if (kind === 'cancel') {
+        // Terminal delivery acquires the request lock itself; schedule it after acceptance.
+        const updated = await this.store.updateRequest(requestId, cur => ({ ...cur, status: 'failed', outcome: 'failed', errorMessage: 'Owner 已取消任务', completedAt: this.now() }))
+        const completion = new Promise<void>(resolve => setTimeout(resolve, 0)).then(async () => {
+          if (!updated) return
+          const transport = this.getTransport()
+          if (transport && updated.progressMessageId) await transport.patchCard(updated.progressMessageId, this.buildCard(updated, { stage: 'failed' }))
+          if (transport && updated.reactionId) await transport.deleteReaction(updated.messageId, updated.reactionId)
+        })
+        return { response: { toast: { type: 'info', content: '任务已取消' }, card: { type: 'raw', data: this.buildCard(updated ?? record, { stage: 'failed' }) } }, completion }
+      }
+      if (kind !== 'submit_links' && kind !== 'ignore_continue') return reject('未知操作')
+      let files = structuredClone(record.oversizedFiles ?? [])
+      if (kind === 'submit_links') {
+        let anyInput = false
+        let invalid = false
+        files = files.map(file => {
+          if (file.status === 'ready') return file
+          const raw = action.formValue?.[`f_${file.slot}`]
+          const inputValue = (typeof raw === 'string' ? raw : file.inputValue ?? '').trim()
+          anyInput ||= Boolean(inputValue)
+          let error: string | undefined
+          if (inputValue) {
+            try {
+              if (new TextEncoder().encode(inputValue).length > 1000) throw new Error('输入过长')
+              preflightSupplement(inputValue, this.getSettings().allowedLocalShareDirs ?? '')
+            } catch (err) { error = errText(err); invalid = true }
+          }
+          return { ...file, inputValue: inputValue.slice(0, 1000), error }
+        })
+        if (!anyInput && !files.every(f => f.status === 'ready')) return { response: { toast: { type: 'warning', content: '请至少填写一个文件链接或共享路径' } } }
+        if (invalid) {
+          const updated = await this.store.updateRequest(requestId, cur => ({ ...cur, oversizedFiles: files }))
+          return { response: { toast: { type: 'error', content: '文件输入校验失败，请修改标红项' }, card: { type: 'raw', data: buildWaitingInputCard(updated!) } } }
+        }
+      }
+      const updated = await this.store.updateRequest(requestId, cur => ({ ...cur, status: 'resuming', oversizedFiles: files, updatedAt: this.now() }))
+      const completion = new Promise<void>(resolve => setTimeout(resolve, 0)).then(() => this.resumeWaitingRequest(updated!, kind === 'ignore_continue'))
+      return { response: { toast: { type: 'info', content: '正在准备文件' }, card: { type: 'raw', data: this.buildCard(updated!, { stage: 'preparing' }) } }, completion }
+    })
+  }
+
+  private async resumeWaitingRequest(record: BridgeRequestRecord, ignore: boolean): Promise<void> {
+    const transport = this.getTransport()
+    const context = record.resumeContext
+    if (!transport || !context) throw new Error('缺少恢复上下文或飞书连接')
+    const files = structuredClone(record.oversizedFiles ?? [])
+    if (!ignore) {
+      for (const file of files) {
+        if (file.status === 'ready') continue
+        try {
+          if (!file.inputValue) throw new Error('请补充文件链接，或点击忽略继续')
+          const result = await downloadSupplement({ file, settings: this.getSettings(), transport, targetBot: record.targetBot,
+            conversationKey: context.attachmentConversationKey, signal: this.disposeController.signal })
+          file.status = 'ready'; file.error = undefined; file.localPath = result.localPath
+        } catch (err) { file.status = 'failed'; file.error = errText(err).replace(/https?:\/\/\S+/g, '[云文件链接]').replace(/(?:\/[\w.~-]+){2,}/g, '[路径]') }
+        await this.withRequestLock(record.requestId, async () => {
+          const current = this.store.getRequest(record.requestId)
+          if (current?.status === 'resuming' && !current.outcome) await this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: structuredClone(files) }))
+        })
+      }
+    }
+    const dispatchRecord = await this.withRequestLock(record.requestId, async () => {
+      const current = this.store.getRequest(record.requestId)
+      if (!current || current.status !== 'resuming' || current.outcome || this.disposeController.signal.aborted) return undefined
+      if (!ignore && files.some(f => f.status !== 'ready')) {
+        const waiting = await this.store.updateRequest(record.requestId, cur => ({ ...cur, status: 'awaiting_input', oversizedFiles: files,
+          revision: (cur.revision ?? 0) + 1, nonce: randomUUID(), updatedAt: this.now() }))
+        if (waiting?.progressMessageId) await transport.patchCard(waiting.progressMessageId, buildWaitingInputCard(waiting))
+        this.emitSnapshot()
+        return undefined
+      }
+      return this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: files }))
+    })
+    if (!dispatchRecord) return
+    await this.dispatchPrepared({ record: dispatchRecord, transport, msg: context.msg, decision: context.decision as DispatchDecision,
+      conv: { conversationKey: record.conversationKey }, currentNow: record.createdAt, timeoutMs: this.getSettings().requestTimeoutSec * 1000,
+      sessionAliasKeys: context.sessionAliasKeys, fetchedItems: context.fetchedItems,
+      promptForBot: [context.frozenPrompt, ...files.filter(f => f.status === 'ready').map(f => `[补充附件：${f.fileName}] ${f.localPath}`)].join('\n') })
   }
 
   private isSettled(requestId: string): boolean {
@@ -925,7 +1052,7 @@ export class BridgeEngine {
     // Live preparation is bounded by its own deadlines; its response window starts at dispatch.
     if (this.preparingRequestIds.has(requestId)) return false
     const res = await this.transitionTerminal(requestId, 'timeout', (existing) => ({
-      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将以新消息送达。`
+      errorMessage: existing.status === 'awaiting_input' || existing.status === 'resuming' ? '等待补充超限文件超过 30 分钟，任务已关闭，请重新发送消息。' : `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将以新消息送达。`
     }))
     return res.ok || res.code === 'delivery_failed'
   }
@@ -938,6 +1065,14 @@ export class BridgeEngine {
     await this.store.load()
     const delivered: string[] = []
     for (const req of this.store.listAllRequests()) {
+      if (req.status === 'awaiting_input' && !req.outcome) {
+        await this.withRequestLock(req.requestId, async () => {
+          const current = this.store.getRequest(req.requestId)
+          const transport = this.getTransport()
+          if (current?.status === 'awaiting_input' && current.progressMessageId && transport)
+            await transport.patchCard(current.progressMessageId, buildWaitingInputCard(current)).catch(() => undefined)
+        })
+      }
       if (!req.outcome || req.status === 'posted') continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const current = this.store.getRequest(req.requestId)
@@ -1240,7 +1375,7 @@ export class BridgeEngine {
     const checkNow = nowOverride ?? this.now()
     const timedOutIds: string[] = []
     for (const req of this.store.listAllRequests()) {
-      if ((req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
+      if ((req.status === 'awaiting_input' || req.status === 'resuming' || req.status === 'received' || req.status === 'dispatched') && req.deadlineAt <= checkNow) {
         const didTimeout = await this.handleTimeout(req.requestId)
         if (didTimeout) timedOutIds.push(req.requestId)
       }

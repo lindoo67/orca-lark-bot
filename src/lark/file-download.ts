@@ -111,6 +111,7 @@ export type ResourceDownloadOutcome =
       ok: false
       fileName?: string
       reason: string
+      oversized?: { actualBytes?: number; maxBytes: number }
       kindLabel: ExtractedMessageResource['kindLabel']
     }
 
@@ -666,6 +667,7 @@ export function classifyDownloadError(err: unknown, maxBytes: number): string {
  * directly to disk without buffering in memory or omitting socket timeouts.
  */
 export async function fetchFeishuMessageResource(options: {
+  driveFileToken?: string
   domain: string
   getToken: (signal: AbortSignal) => Promise<string>
   fetchImpl: typeof fetch
@@ -697,12 +699,13 @@ export async function fetchFeishuMessageResource(options: {
     const token = await getToken(streamAbort.signal)
     streamAbort.signal.throwIfAborted()
 
-    const path = `/open-apis/im/v1/messages/${encodeURIComponent(
+    const path = options.driveFileToken ? `/open-apis/drive/v1/files/${encodeURIComponent(options.driveFileToken)}/download` : `/open-apis/im/v1/messages/${encodeURIComponent(
       params.messageId
     )}/resources/${encodeURIComponent(params.fileKey)}?type=${encodeURIComponent(params.type)}`
 
     const res = await fetchImpl(`${domain}${path}`, {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `Bearer ${token}` },
       signal: streamAbort.signal
     })
@@ -1206,6 +1209,7 @@ async function downloadAndSaveResourceCore(
       ok: false,
       fileName: displayHint,
       reason,
+      ...(err instanceof ResourceTooLargeError ? { oversized: { actualBytes: err.actualBytes, maxBytes: err.maxBytes } } : {}),
       kindLabel: resource.kindLabel
     }
   } finally {
@@ -1389,6 +1393,7 @@ export function formatAttachmentOutcomeLine(
 }
 
 export interface RequestResourceDownloader {
+  oversizedFiles?: import('../types').OversizedFile[]
   observeMessage?(record: import('./attachment-manifest').ArchiveRecord): Promise<void>
   markMessageRecalled?(messageId: string): Promise<void>
   /** Downloads all resources in a message/sub-message and returns formatted attachment lines. */
@@ -1465,6 +1470,7 @@ export function createRequestResourceDownloader(options: {
   if (!config.enabled) return undefined
   const nowMs = options.nowMs ?? Date.now()
   const maxBytes = config.maxSizeMb * 1024 * 1024
+  const oversizedFiles: import('../types').OversizedFile[] = []
   const seen = new Map<string, Promise<ResourceDownloadOutcome>>()
   let count = 0
   let cleanupChecked = false
@@ -1500,6 +1506,7 @@ export function createRequestResourceDownloader(options: {
     }
   }
   return {
+    oversizedFiles,
     observeMessage: record => metadata(async manifest => {
       if (record.deleted) await manifest.markMessageRecalled(record.messageId, nowMs)
       await manifest.appendArchive(record)
@@ -1583,6 +1590,10 @@ export function createRequestResourceDownloader(options: {
           seen.set(cacheKey, pending)
         }
         const outcome = await pending
+        if (!outcome.ok && outcome.oversized && !oversizedFiles.some(f => f.messageId === messageId && f.fileKey === res.fileKey)) {
+          oversizedFiles.push({ slot: oversizedFiles.length, messageId, resourceType: res.type, fileKey: res.fileKey,
+            fileName: outcome.fileName ?? res.kindLabel, ...outcome.oversized, kindLabel: res.kindLabel, location: '飞书消息附件' })
+        }
         lines.push(formatAttachmentOutcomeLine(outcome, multi))
       }
       return lines

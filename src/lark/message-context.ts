@@ -30,6 +30,7 @@ export const FORWARDED_HEADER = '[Forwarded chat history]'
 const MERGE_FORWARD_LABEL = '[合并转发聊天记录]'
 
 export interface MessageContext {
+  oversized?: import('../types').OversizedFile[]
   thread?: string
   /** Successfully fetched, eligible items used for the accepted-dispatch watermark. */
   fetchedItems?: LarkMessageItem[]
@@ -358,7 +359,7 @@ export async function buildMessageContext(params: {
   const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal, downloader)
   shared.observe = observe
   if (wantThread) shared.attachmentCache = new Map()
-  const result: MessageContext = {}
+  const result: MessageContext = { oversized: params.downloader?.oversizedFiles }
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
   // Sequential so anonymous `User N` labels and per-request download caps stay deterministic.
@@ -578,6 +579,7 @@ export async function buildMessageContext(params: {
     // Snapshot so a late-finishing lookup cannot mutate what the caller already used.
     ctx = {
       thread: result.thread ?? (wantThread ? `${THREAD_HEADER}\n(获取话题历史超时)` : undefined),
+      oversized: structuredClone(result.oversized),
       fetchedItems: result.fetchedItems,
       directAttachments: wantDirect
         ? (result.directAttachments ?? ['[附件未下载: 下载超时]'])
