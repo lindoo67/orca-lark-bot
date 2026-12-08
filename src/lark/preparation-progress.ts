@@ -69,7 +69,8 @@ export class PreparationProgress {
     if (e) {
       const name = escape(e.fileName ?? '附件')
       const index = `${this.resources.size}/${Math.max(this.total, this.resources.size)}`
-      if (e.phase === 'complete') lines.push(`✓ 附件 (${index}) ${name} 下载完成`)
+      if (e.cached === true) lines.push(`⚡ 附件 (${index}) ${name} 已命中本地缓存（跳过下载）`)
+      else if (e.phase === 'complete') lines.push(`✓ 附件 (${index}) ${name} 下载完成`)
       else if (e.phase === 'failed') lines.push(`跳过附件 (${index}) ${name}：${escape(e.reason ?? '下载失败')}`)
       else lines.push(`⬇ 正在下载附件 (${index}) ${name}：${e.totalBytes
         ? `${Math.min(100, Math.floor(e.downloadedBytes / e.totalBytes * 100))}%（${size(e.downloadedBytes)} / ${size(e.totalBytes)}）`

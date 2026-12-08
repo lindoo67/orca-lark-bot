@@ -5,6 +5,19 @@ import { buildStageCard, jsonByteLength, MAX_CARD_BYTES } from './lark/cards'
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 const event = (bytes: number) => ({ resourceId: 'opaque', phase: 'bytes' as const, fileName: 'app_*.log', downloadedBytes: bytes, totalBytes: 20 * 1024 * 1024 })
 
+test('cached completion displays a cache hit without download wording', async () => {
+  let now = 0
+  const patches: string[] = []
+  const reporter = new PreparationProgress(async lines => { patches.push(lines.join('\n')) }, () => now)
+  try {
+    now = 901
+    reporter.download({ ...event(10), phase: 'complete', cached: true })
+    await tick()
+    assert.ok(patches[0].includes('⚡ 附件 (1/1)'))
+    assert.ok(patches[0].includes('已命中本地缓存（跳过下载）'))
+  } finally { reporter.close() }
+})
+
 test('preparation grace cancels all pending frames when context finishes quickly', async () => {
   const patches: unknown[] = []
   const reporter = new PreparationProgress(async (lines) => { patches.push(lines) })

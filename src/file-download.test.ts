@@ -71,9 +71,9 @@ test('download snapshots count each chunk once, ignore cache hits, and isolate t
       }
     })!
     const content = JSON.stringify({ file_key: 'secret_file_key', file_name: '../../app_*.log' })
-    await downloader.resolveMessageAttachments('message', 'file', content)
+    await downloader.resolveMessageAttachments(`message-${contentLength}`, 'file', content)
     const before = events.length
-    await downloader.resolveMessageAttachments('message', 'file', content)
+    await downloader.resolveMessageAttachments(`message-${contentLength}`, 'file', content)
     assert.equal(events.length, before)
       assert.deepEqual(events.map((e) => e.downloadedBytes), [0, 2, 6, 6])
       assert.equal(events.at(-1)?.phase, 'complete')
@@ -105,7 +105,7 @@ test('JSON peek replay and partial disk writes do not double-count downloaded by
         config: { ...normalizeFileDownloadConfig({ fileDownloadEnabled: true }), downloadDir: dir, retentionDays: 0 },
         onProgress: (event) => { events.push(event) }
       })!
-      await downloader.resolveMessageAttachments('json', 'file', '{"file_key":"json"}')
+      await downloader.resolveMessageAttachments(`json-${rawLength}`, 'file', '{"file_key":"json"}')
       assert.equal(events.at(-1)?.phase, 'complete')
       assert.equal(events.at(-1)?.downloadedBytes, payload.length)
       assert.equal(events.at(-1)?.totalBytes, rawLength === String(payload.length) ? payload.length : undefined)
@@ -982,8 +982,17 @@ test('degrades gracefully without blocking dispatch on missing im:resource permi
     dispatched[2].payload.text,
     '[文件: infinite.log]\n[附件未下载: 文件大小超过单文件上限 (1 MB)]'
   )
-  const remainingFiles = await readdir(dir).catch(() => [] as string[])
-  assert.deepEqual(remainingFiles, [], 'no partial .part or oversized files left on disk')
+  const remainingFiles = async (path: string): Promise<string[]> => {
+    const files: string[] = []
+    for (const name of await readdir(path).catch(() => [] as string[])) {
+      if (name === '.orca-lark') continue
+      const child = join(path, name)
+      if ((await lstat(child)).isDirectory()) files.push(...await remainingFiles(child))
+      else files.push(child)
+    }
+    return files
+  }
+  assert.deepEqual(await remainingFiles(dir), [], 'no partial .part or oversized data files left on disk')
 
   // 4) Sub-message restriction `code=234043` inside a quoted message degrades with clear note.
   transport.messageLookup.set('om_sub_234043', [

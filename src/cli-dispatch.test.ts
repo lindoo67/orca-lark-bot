@@ -1,4 +1,4 @@
-import { chmod, mkdir, rm, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -31,6 +31,36 @@ import {
 import { BridgeStore, STORAGE_KEYS } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
+
+test('first group attachment uses the replied thread directory and a reset with explicit quote reuses it', async () => {
+  const dir = join(tmpdir(), `thread-attachment-${Date.now()}`)
+  const transport = new MockLarkTransport()
+  const bodies: string[] = []
+  setWorkerTestOverrides({ createTransport: async () => transport, startCallbackServer: false, now: () => NOW,
+    runCliCommand: async req => { bodies.push(req.stdin ?? ''); return { exitCode: 0, signal: null,
+      stdout: makeOrcaSendFullJson({ messageId: 'sent', chatId: 'attachment-chat' }), stderr: '' } }
+  })
+  const host = mockHost({ settings: { appId: 'cli_app', targetBot: 'Relay', allowedChatIds: 'oc_group', autoConnect: true, fileDownloadEnabled: true, fileDownloadDir: dir },
+    secrets: { [SECRET_APP_SECRET]: 'secret' }, storage: { [STORAGE_KEYS.owner]: { ownerOpenId: 'ou_owner_1', pairedAt: NOW } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    transport.resourceLookup.set('first-file', 'root log')
+    const rawContent = '{"file_key":"first-file","file_name":"root.log"}'
+    const routing = { chatType: 'group' as const, chatId: 'oc_group', mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Bot' }] }
+    await transport.simulateIncoming(makeMessage({ ...routing, messageId: 'first-file-message', messageType: 'file', rawContent, text: '@_user_1 /Relay analyze' }))
+    assert.equal(transport.downloadResourceCalls.length, 1)
+    transport.threadLookup.set('omt_reply_first-file-message', { items: [{ messageId: 'first-file-message', msgType: 'file', content: rawContent, createTimeMs: NOW }], hasMore: false })
+    await transport.simulateIncoming(makeMessage({ ...routing, messageId: 'followup', threadId: 'omt_reply_first-file-message', rootId: 'first-file-message', parentId: 'first-file-message',
+      createTimeMs: NOW + 1, text: '@_user_1 /Relay /new analyze again' }))
+    assert.equal(transport.downloadResourceCalls.length, 1)
+    assert.match(bodies.at(-1)!, /本地缓存复用/)
+    assert.ok(!bodies.at(-1)!.includes('root-2.log'))
+    const botDirs = await readdir(join(dir, 'Relay'))
+    let dataFiles = 0
+    for (const session of botDirs) dataFiles += (await readdir(join(dir, 'Relay', session))).filter(name => name.endsWith('.log')).length
+    assert.equal(dataFiles, 1)
+  } finally { await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
+})
 
 const NOW = 1_795_680_000_000
 
@@ -208,10 +238,12 @@ test('orca-cli thread watermark survives reload, skips old attachments, resets f
     rejected = false
     await send('reset', NOW + 4, '/new fresh request')
     assert.match(bodies.at(-1)!, /root.log/)
-    assert.equal(transport.downloadResourceCalls.length, 2)
+    assert.match(bodies.at(-1)!, /本地缓存复用/)
+    assert.ok(!bodies.at(-1)!.includes('root-2.log'))
+    assert.equal(transport.downloadResourceCalls.length, 1)
     await send('switch', NOW + 5, '/Coder analyze')
     assert.match(bodies.at(-1)!, /root.log/)
-    assert.equal(transport.downloadResourceCalls.length, 3)
+    assert.equal(transport.downloadResourceCalls.length, 2, 'a different Bot has its own attachment scope')
   } finally {
     await worker.deactivate()
     await rm(dir, { recursive: true, force: true })

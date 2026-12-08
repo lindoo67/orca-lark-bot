@@ -3,6 +3,7 @@
 // byte-ceiling streaming, recursive retention cleanup, and Chinese degradation notes.
 
 import { randomBytes } from 'node:crypto'
+import { AttachmentManifest, cleanupSessionMetadata, withSessionIO } from './attachment-manifest'
 import {
   chmod,
   link,
@@ -101,6 +102,7 @@ export type ResourceDownloadOutcome =
   | {
       ok: true
       localPath: string
+      cached?: boolean
       fileName: string
       sizeBytes: number
       kindLabel: ExtractedMessageResource['kindLabel']
@@ -113,6 +115,7 @@ export type ResourceDownloadOutcome =
     }
 
 export interface DownloadProgressEvent {
+  cached?: boolean
   resourceId: string
   phase: 'start' | 'bytes' | 'complete' | 'failed'
   fileName?: string
@@ -890,7 +893,7 @@ function acquireActiveDir(dirPath: string, tracked: string[]): void {
   tracked.push(normalized)
 }
 
-function releaseActiveDirs(tracked: readonly string[]): void {
+export function releaseActiveDirs(tracked: readonly string[]): void {
   for (const dirPath of tracked) {
     const next = (activeDownloadDirRefCounts.get(dirPath) ?? 1) - 1
     if (next <= 0) activeDownloadDirRefCounts.delete(dirPath)
@@ -908,14 +911,14 @@ interface VerifiedDownloadDirs {
   realSessionDir: string
 }
 
-async function ensureSafeChildDir(
+export async function ensureSafeChildDir(
   parentRealDir: string,
   segment: string,
-  trackedActive: string[]
+  trackedActive?: string[]
 ): Promise<string> {
   const candidate = resolve(parentRealDir, segment)
   assertContainedInDir(parentRealDir, candidate)
-  acquireActiveDir(candidate, trackedActive)
+  if (trackedActive) acquireActiveDir(candidate, trackedActive)
   await mkdir(candidate, { recursive: false, mode: 0o755 }).catch((err: unknown) => {
     if ((err as { code?: string } | undefined)?.code !== 'EEXIST') throw err
   })
@@ -925,13 +928,13 @@ async function ensureSafeChildDir(
   }
   const realChild = await realpath(candidate)
   assertContainedInDir(parentRealDir, realChild)
-  if (realChild !== candidate) {
+  if (realChild !== candidate && trackedActive) {
     acquireActiveDir(realChild, trackedActive)
   }
   return realChild
 }
 
-async function ensureSafeDownloadHierarchy(
+export async function ensureSafeDownloadHierarchy(
   downloadDir: string,
   safeBotName: string,
   sessionDirName: string,
@@ -1231,6 +1234,7 @@ async function cleanManagedSubtree(
 
   let removed = 0
   for (const name of entries) {
+    if (name === '.orca-lark') continue
     const targetPath = resolve(parentRealDir, name)
     try {
       assertContainedInDir(parentRealDir, targetPath)
@@ -1337,10 +1341,12 @@ export async function cleanupExpiredDownloads(options: {
             if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) continue
             const realSessionDir = await realpath(sessionPath)
             assertContainedInDir(realBotDir, realSessionDir)
-            removed += await cleanManagedSubtree(realSessionDir, nowMs, maxAgeMs, 1, log)
-            const sessionRemoved = await tryRemoveEmptyManagedDir(realBotDir, sessionPath).catch(
-              () => false
-            )
+            const sessionRemoved = await withSessionIO(realSessionDir, async () => {
+              if (isDirActivelyInUse(realSessionDir)) return false
+              removed += await cleanManagedSubtree(realSessionDir, nowMs, maxAgeMs, 1, log)
+              await cleanupSessionMetadata(realSessionDir, nowMs, maxAgeMs)
+              return tryRemoveEmptyManagedDir(realBotDir, sessionPath).catch(() => false)
+            })
             if (sessionRemoved) recycledManagedSession = true
           } catch (err) {
             log?.(
@@ -1373,7 +1379,7 @@ export function formatAttachmentOutcomeLine(
   includeNameOnFailure = false
 ): string {
   if (outcome.ok) {
-    return `[附件已下载] 本地只读路径: ${outcome.localPath} | 文件名: ${outcome.fileName} | 大小: ${formatFileSize(outcome.sizeBytes)}`
+    return `[附件已下载] ${outcome.cached ? '(本地缓存复用) ' : ''}本地只读路径: ${outcome.localPath} | 文件名: ${outcome.fileName} | 大小: ${formatFileSize(outcome.sizeBytes)}`
   }
   const label =
     includeNameOnFailure && outcome.fileName
@@ -1383,6 +1389,8 @@ export function formatAttachmentOutcomeLine(
 }
 
 export interface RequestResourceDownloader {
+  observeMessage?(record: import('./attachment-manifest').ArchiveRecord): Promise<void>
+  markMessageRecalled?(messageId: string): Promise<void>
   /** Downloads all resources in a message/sub-message and returns formatted attachment lines. */
   resolveMessageAttachments(
     messageId: string,
@@ -1448,6 +1456,7 @@ export function createRequestResourceDownloader(options: {
   config: FileDownloadConfig
   targetBot?: string
   conversationKey?: string
+  aliasConversationKeys?: string[]
   nowMs?: number
   log?: (msg: string) => void
   onProgress?: (event: DownloadProgressEvent) => void
@@ -1481,7 +1490,21 @@ export function createRequestResourceDownloader(options: {
     }
   }
 
+  const metadata = async (fn: (manifest: AttachmentManifest) => Promise<void>): Promise<void> => {
+    for (const key of [...new Set([conversationKey, ...(options.aliasConversationKeys ?? [])])]) {
+      const tracked: string[] = []
+      try {
+        const dirs = await ensureSafeDownloadHierarchy(config.downloadDir, sanitizeBotDirName(targetBot), buildSessionDirName(key), tracked)
+        await withSessionIO(dirs.realSessionDir, () => fn(new AttachmentManifest(dirs.realSessionDir, targetBot, key, log)))
+      } catch { log?.('attachment metadata update failed') } finally { releaseActiveDirs(tracked) }
+    }
+  }
   return {
+    observeMessage: record => metadata(async manifest => {
+      if (record.deleted) await manifest.markMessageRecalled(record.messageId, nowMs)
+      await manifest.appendArchive(record)
+    }),
+    markMessageRecalled: messageId => metadata(manifest => manifest.markMessageRecalled(messageId, nowMs)),
     async resolveMessageAttachments(
       messageId: string,
       messageType: string,
@@ -1501,22 +1524,62 @@ export function createRequestResourceDownloader(options: {
           const resourceId = randomBytes(12).toString('hex')
           const observe = (event: Omit<DownloadProgressEvent, 'resourceId'>): void =>
             notifyProgress(options.onProgress, { ...event, resourceId })
-          if (count >= MAX_FILES_PER_REQUEST) {
-            const outcome: ResourceDownloadOutcome = {
-              ok: false, fileName: res.rawFileName ? sanitizeFileName(res.rawFileName) : undefined,
-              reason: `单次请求附件下载数已达上限 (${MAX_FILES_PER_REQUEST} 个)`, kindLabel: res.kindLabel
+          pending = Promise.resolve().then(async () => {
+            for (const key of [...new Set([conversationKey, ...(options.aliasConversationKeys ?? [])])]) {
+              const tracked: string[] = []
+              try {
+                const dirs = await ensureSafeDownloadHierarchy(config.downloadDir, sanitizeBotDirName(targetBot), buildSessionDirName(key), tracked)
+                const entry = await withSessionIO(dirs.realSessionDir, () => new AttachmentManifest(dirs.realSessionDir, targetBot, key, log).lookup(messageId, res.type, res.fileKey, nowMs, maxBytes))
+                if (!entry) continue
+                if (entry.status === 'recalled') return { ok: false, reason: '消息已撤回', kindLabel: res.kindLabel }
+                observe({ phase: 'complete', cached: true, fileName: entry.fileName, downloadedBytes: entry.sizeBytes, totalBytes: entry.sizeBytes })
+                return { ok: true, cached: true, localPath: resolve(dirs.realSessionDir, entry.fileName), fileName: entry.fileName, sizeBytes: entry.sizeBytes, kindLabel: res.kindLabel }
+              } catch { log?.('attachment manifest lookup skipped') } finally { releaseActiveDirs(tracked) }
             }
-            pending = Promise.resolve().then(() => {
-              observe({ phase: 'failed', downloadedBytes: 0, fileName: outcome.fileName, reason: outcome.reason })
+            const tracked: string[] = []
+            try {
+              const dirs = await ensureSafeDownloadHierarchy(config.downloadDir, sanitizeBotDirName(targetBot), buildSessionDirName(conversationKey), tracked)
+              const outcome = await withSessionIO(dirs.realSessionDir, async () => {
+                const manifest = new AttachmentManifest(dirs.realSessionDir, targetBot, conversationKey, log)
+                // Recheck under the download transaction: concurrent requests must not publish duplicates.
+                try {
+                  const entry = await manifest.lookup(messageId, res.type, res.fileKey, nowMs, maxBytes)
+                  if (entry?.status === 'recalled') return { ok: false as const, reason: '消息已撤回', kindLabel: res.kindLabel }
+                  if (entry) {
+                    observe({ phase: 'complete', cached: true, fileName: entry.fileName, downloadedBytes: entry.sizeBytes })
+                    return { ok: true as const, cached: true, localPath: resolve(dirs.realSessionDir, entry.fileName), fileName: entry.fileName, sizeBytes: entry.sizeBytes, kindLabel: res.kindLabel }
+                  }
+                } catch { log?.('attachment manifest lookup skipped') }
+                if (count >= MAX_FILES_PER_REQUEST) {
+                  const outcome: ResourceDownloadOutcome = {
+                    ok: false, fileName: res.rawFileName ? sanitizeFileName(res.rawFileName) : undefined,
+                    reason: `单次请求附件下载数已达上限 (${MAX_FILES_PER_REQUEST} 个)`, kindLabel: res.kindLabel
+                  }
+                  observe({ phase: 'failed', downloadedBytes: 0, fileName: outcome.fileName, reason: outcome.reason })
+                  return outcome
+                } else {
+                  count++
+                  const outcome = await downloadAndSaveResourceCore({
+                    transport, messageId, resource: res, downloadDir: config.downloadDir, maxBytes,
+                    timeoutMs: config.downloadTimeoutMs, targetBot, conversationKey, nowMs, signal, log
+                  }, observe)
+                  try {
+                    if (outcome.ok) await manifest.put({ messageId, resourceType: res.type, fileKey: res.fileKey, status: 'cached', fileName: outcome.fileName,
+                      sizeBytes: outcome.sizeBytes, downloadedAtMs: nowMs, lastHitAtMs: nowMs,
+                      ...(config.retentionDays > 0 ? { expiresAtMs: nowMs + config.retentionDays * DAY_MS } : {}) })
+                    else if (outcome.reason.includes('撤回') || outcome.reason.includes('不存在')) await manifest.markMessageRecalled(messageId, nowMs)
+                  } catch { log?.('attachment manifest write failed') }
+                  return outcome
+                }
+              })
+              if (!outcome.ok && (outcome.reason.includes('撤回') || outcome.reason.includes('不存在'))) {
+                // Release the primary lock before locking aliases: reversed alias orders must not deadlock.
+                await metadata(manifest => manifest.markMessageRecalled(messageId, nowMs))
+              }
               return outcome
-            })
-          } else {
-            count++
-            pending = Promise.resolve().then(() => downloadAndSaveResourceCore({
-              transport, messageId, resource: res, downloadDir: config.downloadDir, maxBytes,
-              timeoutMs: config.downloadTimeoutMs, targetBot, conversationKey, nowMs, signal, log
-            }, observe))
-          }
+            } catch (err) { return { ok: false, reason: classifyDownloadError(err, maxBytes), kindLabel: res.kindLabel } }
+            finally { releaseActiveDirs(tracked) }
+          })
           seen.set(cacheKey, pending)
         }
         const outcome = await pending

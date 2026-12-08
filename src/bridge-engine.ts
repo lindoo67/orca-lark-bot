@@ -723,12 +723,19 @@ export class BridgeEngine {
         })
       }, this.now)
       this.preparationReporters.set(requestId, reporter)
+      const latestThreadId = msg.threadId ?? this.store.getRequest(requestId)?.threadId
+      const attachmentConversationKey = latestThreadId && !ownerDm ? buildConversationKey({
+        domain: this.getSettings().domain, appId: this.getSettings().appId, targetBot,
+        chatId: msg.chatId, chatType: msg.chatType, threadId: latestThreadId,
+        rootId: msg.rootId, messageId: msg.messageId
+      }).conversationKey : conv.conversationKey
       const downloader = createRequestResourceDownloader({
         transport,
         config: dlConfig,
         onProgress: reporter.download,
         targetBot,
-        conversationKey: conv.conversationKey,
+        conversationKey: attachmentConversationKey,
+        aliasConversationKeys: [conv.conversationKey, ...sessionAliasKeys],
         nowMs: this.now(),
         log: this.log
       })

@@ -62,6 +62,7 @@ export class SenderLabeler {
 
 /** Budget shared by the quoted and forwarded blocks of one incoming message. */
 interface SharedBudget {
+  observe?: (item: LarkMessageItem) => Promise<void>
   rendered: number
   truncated: boolean
   labeler: SenderLabeler
@@ -92,6 +93,7 @@ async function renderItemWithAttachments(
   shared: SharedBudget
 ): Promise<string> {
   const baseText = itemText(item, maxRunes)
+  await shared.observe?.(item)
   if (item.deleted || !shared.downloader) return baseText
   const attachmentLines = shared.attachmentCache?.get(item.messageId) ?? await shared.downloader.resolveMessageAttachments(
     item.messageId,
@@ -235,6 +237,7 @@ async function renderQuotedTranscript(
   const items = await transport.getMessage(parentId, shared.signal)
   const parent = items.find((i) => i.messageId === parentId) ?? items[0]
   if (!parent) throw new Error('quoted message not found')
+  await shared.observe?.(parent)
   const state = newState(shared)
   const label = shared.labeler.label(parent)
   if (parent.msgType === 'merge_forward' && !parent.deleted) {
@@ -301,6 +304,26 @@ export async function buildMessageContext(params: {
   log?: (msg: string) => void
 }): Promise<MessageContext> {
   const { transport, msg, log } = params
+  const archiveLabeler = new SenderLabeler(params.ownerOpenId)
+  const observe = async (item: LarkMessageItem): Promise<void> => {
+    if (params.excludeMessageIds?.has(item.messageId)) return
+    try {
+      if (item.deleted) await params.downloader?.markMessageRecalled?.(item.messageId)
+      let archiveText = itemText(item, CONTEXT_LIMITS.maxRunesQuoted)
+      for (const identity of [item.senderId, item.chatId, msg.chatId, params.ownerOpenId,
+        ...(item.mentions ?? []).map(mention => mention.openId)]) {
+        if (identity) archiveText = archiveText.split(identity).join('[redacted]')
+      }
+      await params.downloader?.observeMessage?.({
+        messageId: item.messageId, createTimeMs: item.createTimeMs, senderLabel: archiveLabeler.label(item),
+        msgType: item.msgType, text: archiveText,
+        attachments: extractMessageResources(item.msgType, item.content).map(resource => ({ resourceType: resource.type, fileKey: resource.fileKey })),
+        deleted: item.deleted === true, recordedAtMs: Date.now()
+      })
+    } catch { log?.('thread archive update failed') }
+  }
+  await observe({ messageId: msg.messageId, createTimeMs: msg.createTimeMs, senderId: msg.senderOpenId,
+    senderType: msg.senderType, msgType: msg.messageType, content: msg.rawContent, mentions: msg.mentions })
   const stage = (phase: ContextStageEvent['phase'], label: string, attachmentCount?: number): void =>
     notifyProgress(params.onStage, { phase, label, attachmentCount })
   stage('start', '正在准备上下文…', extractMessageResources(msg.messageType, msg.rawContent).length)
@@ -333,6 +356,7 @@ export async function buildMessageContext(params: {
     }
   }
   const shared = newBudget(new SenderLabeler(params.ownerOpenId), controller.signal, downloader)
+  shared.observe = observe
   if (wantThread) shared.attachmentCache = new Map()
   const result: MessageContext = {}
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
@@ -379,6 +403,8 @@ export async function buildMessageContext(params: {
             for (const item of response.items.slice(0, 50)) {
               if (item.messageId === msg.messageId || params.excludeMessageIds?.has(item.messageId) ||
                   item.createTimeMs > msg.createTimeMs) continue
+              // Watermarks suppress prompt replay, but must not hide a newly observed recall.
+              await observe(item)
               if (params.threadSinceCreateTimeMs !== undefined &&
                   (item.createTimeMs < params.threadSinceCreateTimeMs ||
                    (item.createTimeMs === params.threadSinceCreateTimeMs && item.messageId === params.threadSinceMessageId))) continue
@@ -433,6 +459,7 @@ export async function buildMessageContext(params: {
         !controller.signal.aborted) {
       try {
         const root = (await transport.getMessage(msg.rootId, controller.signal)).find((item) => item.messageId === msg.rootId)
+        if (root && root.createTimeMs <= msg.createTimeMs) await observe(root)
         if (root && root.createTimeMs <= msg.createTimeMs &&
             (params.threadSinceCreateTimeMs === undefined || root.createTimeMs > params.threadSinceCreateTimeMs ||
              (root.createTimeMs === params.threadSinceCreateTimeMs && root.messageId !== params.threadSinceMessageId))) {

@@ -20,6 +20,34 @@ import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 
+test('context archives eligible direct, thread and quoted messages and marks recalls despite archive failures', async () => {
+  const transport = new MockLarkTransport()
+  transport.threadLookup.set('t', { items: [item({ messageId: 'deleted', deleted: true }), item({ messageId: 'progress' })], hasMore: false })
+  transport.messageLookup.set('quoted', [item({ messageId: 'quoted' })])
+  const archived: import('./lark/attachment-manifest').ArchiveRecord[] = []
+  const recalls: string[] = []
+  const context = await buildMessageContext({ transport,
+    msg: incoming({ threadId: 't', parentId: 'quoted', createTimeMs: 100 }),
+    excludeMessageIds: new Set(['progress']), ownerOpenId: 'ou_owner',
+    downloader: {
+      resolveMessageAttachments: async () => [],
+      markMessageRecalled: async id => { recalls.push(id) },
+      observeMessage: async record => { archived.push(record); throw new Error('disk unavailable') }
+    }
+  })
+  assert.ok(context.quoted?.includes('quoted'))
+  assert.ok(context.thread?.includes('消息已撤回'))
+  assert.ok(recalls.includes('deleted'))
+  assert.ok(archived.some(record => record.messageId === 'om_in'))
+  assert.ok(archived.some(record => record.messageId === 'quoted'))
+  assert.equal(archived.some(record => record.messageId === 'progress'), false)
+  assert.equal(JSON.stringify(archived).includes('ou_owner'), false)
+  recalls.length = 0
+  await buildMessageContext({ transport, msg: incoming({ threadId: 't', createTimeMs: 100 }), threadSinceCreateTimeMs: 50,
+    downloader: { resolveMessageAttachments: async () => [], markMessageRecalled: async id => { recalls.push(id) } } })
+  assert.ok(recalls.includes('deleted'), 'recalls older than the prompt watermark still invalidate the cache')
+})
+
 function item(overrides: Partial<LarkMessageItem> & { messageId: string }): LarkMessageItem {
   return {
     msgType: 'text',
