@@ -490,3 +490,14 @@ test('thread summaries do not expand forwarded trees; quoted merge_forward still
   assert.ok(!ctx.thread!.includes('forward child'))
   assert.match(ctx.quoted!, /forward child/)
 })
+
+test('incremental thread follow-up skips implicit root parent (parentId === rootId) so root attachments are not re-downloaded', async () => {
+  const transport = new MockLarkTransport()
+  const root = item({ messageId: 'om_root', createTimeMs: 1, msgType: 'file', content: JSON.stringify({ file_key: 'fk_root', file_name: 'main.log' }) })
+  transport.threadLookup.set('t', { items: [root], hasMore: false })
+  transport.messageLookup.set('om_root', [root])
+  const msg = incoming({ messageId: 'om_followup', threadId: 't', rootId: 'om_root', parentId: 'om_root', createTimeMs: 10 })
+  const ctx = await buildMessageContext({ transport, msg, threadSinceCreateTimeMs: 5, threadSinceMessageId: 'om_turn1' })
+  assert.equal(ctx.thread, undefined)
+  assert.equal(ctx.quoted, undefined)
+})

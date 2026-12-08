@@ -1492,7 +1492,8 @@ test('end-to-end spaced Bot names & alias routes across DM, group @bot, real spa
     assert.equal(cliCalls.length, 5)
     assert.equal(cliCalls[4].to, 'bot:充电专家 Volt')
     assert.equal(cliCalls[4].chat, 'orca_chat_3')
-    assert.match(cliCalls[4].stdin, /\[Owner request\]\n再看下温度保护阈值$/)
+    assert.match(cliCalls[4].stdin, /\[User Message\]\n再看下温度保护阈值$/)
+    assert.ok(!cliCalls[4].stdin.includes('<<<REFERENCE_CONTEXT'))
 
     // Proactive notify for spaced Bot conversation binding passes `evaluateNotifyTarget` cleanly.
     const notifyRes = await ctrl.engine.handleBotNotify({

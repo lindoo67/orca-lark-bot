@@ -316,7 +316,7 @@ export async function buildMessageContext(params: {
     }
   } : undefined
   const wantThread = Boolean(msg.threadId && transport.listThreadMessages)
-  const wantQuoted = Boolean(msg.parentId)
+  let wantQuoted = Boolean(msg.parentId)
   const wantForwarded = msg.messageType === 'merge_forward'
   const wantDirect =
     Boolean(downloader) && extractMessageResources(msg.messageType, msg.rawContent).length > 0
@@ -356,6 +356,7 @@ export async function buildMessageContext(params: {
     let threadItems: LarkMessageItem[] = []
     let threadOmitted = false
     let threadNote: string | undefined
+    let threadLookupDegraded = false
     if (wantThread && !controller.signal.aborted) {
       stage('start', '正在拉取话题历史…')
       // Reserve time for quoted-parent fallback when thread listing stalls.
@@ -418,6 +419,7 @@ export async function buildMessageContext(params: {
       } catch (err) {
         log?.(`thread message lookup failed for ${msg.messageId}: ${errMsg(err)}`)
         stage('degraded', '话题历史获取失败，已降级')
+        threadLookupDegraded = true
         threadNote = '(无法获取话题历史，其余消息已省略)'
       } finally {
         clearTimeout(listingTimer)
@@ -463,6 +465,12 @@ export async function buildMessageContext(params: {
       }
     }
     trimThread(0)
+    // Direct replies inside a Feishu thread implicitly set parentId = rootId.
+    // Once an incremental watermark exists and thread listing succeeded, that implicit root
+    // was already synced on an earlier turn and must not be re-fetched/re-downloaded as a quote.
+    if (wantThread && !threadLookupDegraded && params.threadSinceCreateTimeMs !== undefined && msg.rootId && msg.parentId === msg.rootId) {
+      wantQuoted = false
+    }
     const parentInThread = (): boolean => threadItems.some((item) => item.messageId === msg.parentId && item.msgType !== 'merge_forward')
     if (wantQuoted && !parentInThread() && !controller.signal.aborted) {
       try {
