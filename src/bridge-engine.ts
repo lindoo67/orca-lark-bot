@@ -978,7 +978,7 @@ export class BridgeEngine {
         this.emitSnapshot()
         return undefined
       }
-      return this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: files }))
+      return this.store.updateRequest(record.requestId, cur => ({ ...cur, oversizedFiles: files, prepNote: ignore ? cur.prepNote : undefined }))
     })
     if (!dispatchRecord) return
     await this.dispatchPrepared({ record: dispatchRecord, transport, msg: context.msg, decision: context.decision as DispatchDecision,
