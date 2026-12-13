@@ -180,12 +180,19 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.equal(/线上 500/.test(JSON.stringify(dmCard.card)), false, 'card preview shows only the user prompt')
 
   const req1 = dispatched[0].payload.request_id
+  assert.match(JSON.stringify(dmCard.card), /Status: QUEUED/)
+  assert.ok(!JSON.stringify(dmCard.card).includes(req1))
   advance(1000)
   assert.equal((await controller.engine.handleBotProgress({ requestId: req1, stage: 'Reading', text: '阅读记录' })).ok, true)
   assert.equal((await controller.engine.handleBotComplete({ requestId: req1, answer: 'FINAL_1' })).ok, true)
   const patches = transport.cardPatches.filter((p) => p.messageId === dmCard.messageId)
   assert.ok(patches.length >= 3, 'processing + progress + final patches target the DM card')
-  for (const p of patches) assert.match(JSON.stringify(p.card), /applink\.feishu\.cn/)
+  for (const p of patches) {
+    assert.match(JSON.stringify(p.card), /applink\.feishu\.cn/)
+    assert.ok(!JSON.stringify(p.card).includes(req1))
+  }
+  assert.match(JSON.stringify(patches[0].card), /Status: WORKING/)
+  assert.match(JSON.stringify(patches.at(-1)!.card), /Status: DONE/)
   assert.match(JSON.stringify(patches.at(-1)!.card), /FINAL_1/)
   assert.equal(transport.reactions.length, 0, 'no DONE reaction in silent mode')
   assert.equal(controller.store.getRequest(req1)?.status, 'posted')
@@ -200,6 +207,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.notEqual(fallback.messageId, req2Card.messageId)
   assert.deepEqual(fallback.target, { receiveIdType: 'chat_id', receiveId: 'oc_owner_dm' })
   assert.match(JSON.stringify(fallback.card), /BOOM/)
+  assert.ok(JSON.stringify(fallback.card).includes(`Request: \`${req2}\` · Status: FAILED`))
   assert.equal(controller.store.getRequest(req2)?.replyMessageId, fallback.messageId)
 
   // Request 3: timeout is patched onto its DM card.
@@ -208,7 +216,8 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   advance(31_000)
   const { timedOutIds } = await worker.request('bridge.sweepTimeouts')
   assert.deepEqual(timedOutIds, [dispatched[2].payload.request_id])
-  assert.match(JSON.stringify(transport.cardPatches.filter((p) => p.messageId === req3Card.messageId).at(-1)!.card), /TIMEOUT/)
+  const timeoutCard = transport.cardPatches.filter((p) => p.messageId === req3Card.messageId).at(-1)!.card
+  assert.ok(JSON.stringify(timeoutCard).includes(`Request: \`${timedOutIds[0]}\` · Status: TIMEOUT`))
 
   // Owner guard hints (empty prompt) also stay private: DM notice card, nothing in the group.
   const textRepliesBefore = transport.textReplies.length

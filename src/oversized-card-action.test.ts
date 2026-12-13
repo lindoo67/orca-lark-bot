@@ -77,7 +77,10 @@ test('oversized pause rejects non Owner and stale buttons; async partial failure
     assert.equal((await h.engine.handleCardAction({ ...h.action('cancel'), appId: 'other' })).response.toast?.type, 'error')
     assert.equal((await h.engine.handleCardAction(h.action('submit_links'))).response.toast?.type, 'warning')
     const invalid = await h.engine.handleCardAction(h.action('submit_links', { f_0: 'https://evil.com/file/abcdefgh', f_1: 'https://feishu.cn/file/ijklmnop' }))
-    assert.ok(JSON.stringify(invalid.response.card).includes('WAITING_INPUT'))
+    const waitingCard = JSON.stringify(invalid.response.card)
+    assert.ok(waitingCard.includes('WAITING_INPUT'))
+    assert.ok(!waitingCard.includes('Request:'))
+    assert.ok(waitingCard.includes(`"requestId":"${h.record.requestId}"`), 'button callbacks still identify the request')
     assert.equal(h.store.getRequest(h.record.requestId)?.oversizedFiles?.[1].inputValue, 'https://feishu.cn/file/ijklmnop')
     let release!: () => void
     const hold = new Promise<void>(resolve => { release = resolve })
@@ -86,7 +89,9 @@ test('oversized pause rejects non Owner and stale buttons; async partial failure
     const submitted = h.action('submit_links', { f_0: 'https://feishu.cn/file/abcdefgh', f_1: 'https://feishu.cn/file/ijklmnop' })
     const accepted = await h.engine.handleCardAction(submitted)
     assert.equal(h.store.getRequest(h.record.requestId)?.status, 'resuming')
-    assert.ok(JSON.stringify(accepted.response.card).includes('PREPARING'))
+    const preparingCard = JSON.stringify(accepted.response.card)
+    assert.ok(preparingCard.includes('Status: PREPARING'))
+    assert.ok(!preparingCard.includes(h.record.requestId))
     assert.equal((await h.engine.handleCardAction(submitted)).response.toast?.type, 'error')
     release(); await accepted.completion
     const failed = h.store.getRequest(h.record.requestId)!

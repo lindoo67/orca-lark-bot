@@ -170,6 +170,9 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   // footer and text, and must not be able to exhaust the card byte budget on its own.
   const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
+  const requestFooter = params.stage === 'failed' || params.stage === 'timeout'
+    ? ` · Request: \`${params.requestId}\``
+    : ''
   let mainText: string
 
   if (params.stage === 'received') {
@@ -210,7 +213,7 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
     elements.push({ tag: 'hr' })
     elements.push({
       tag: 'markdown',
-      content: `<font color="grey">Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}</font>`
+      content: `<font color="grey">Bot: ${params.botName}${requestFooter} · Status: ${meta.badge}</font>`
     })
     return {
       schema: '2.0',
